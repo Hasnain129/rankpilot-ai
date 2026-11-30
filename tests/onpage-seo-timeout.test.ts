@@ -113,10 +113,31 @@ function makeMockClient(
   } as unknown as GoogleGenAI;
 }
 
-function signTestFirebaseJwt(privateKeyPem: string, projectId: string, uid = 'test-user-1'): string {
+const testCertRegistry: Record<string, string> = {};
+
+function createTestAuthFixture(projectId: string, uid: string) {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const kid = `test-kid-${crypto.randomUUID().slice(0, 8)}`;
+  testCertRegistry[kid] = pubPem;
+  return {
+    kid,
+    pubPem,
+    privPem,
+    token: signTestFirebaseJwt(privPem, projectId, uid, kid),
+  };
+}
+
+function signTestFirebaseJwt(
+  privateKeyPem: string,
+  projectId: string,
+  uid = 'test-user-1',
+  kid = 'test-kid'
+): string {
   const now = Math.floor(Date.now() / 1000);
   const b64url = (obj: unknown) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
-  const headerB64 = b64url({ alg: 'RS256', kid: 'test-kid' });
+  const headerB64 = b64url({ alg: 'RS256', kid });
   const payloadB64 = b64url({
     aud: projectId,
     iss: `https://securetoken.google.com/${projectId}`,
@@ -134,10 +155,41 @@ function signTestFirebaseJwt(privateKeyPem: string, projectId: string, uid = 'te
   return `${headerB64}.${payloadB64}.${sig}`;
 }
 
+function isLocalLoopbackUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
+async function closeHttpServer(server: http.Server): Promise<void> {
+  server.closeAllConnections?.();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+const ISOLATED_EXTERNAL_ENV_KEYS = [
+  'DATAFORSEO_LOGIN',
+  'DATAFORSEO_PASSWORD',
+  'GOOGLE_ADS_DEVELOPER_TOKEN',
+  'GOOGLE_ADS_CLIENT_ID',
+  'GOOGLE_ADS_CLIENT_SECRET',
+  'GOOGLE_ADS_REFRESH_TOKEN',
+  'GOOGLE_ADS_CUSTOMER_ID',
+  'SERP_API_KEY',
+  'SERPER_API_KEY',
+] as const;
+
 function withProductionModels<T>(fn: () => Promise<T>): Promise<T> {
   const prevPrimary = process.env.GEMINI_PRIMARY_MODEL;
   const prevFallback = process.env.GEMINI_FALLBACK_MODEL;
   const prevFallbacks = process.env.GEMINI_FALLBACK_MODELS;
+  const prevOptional: Record<string, string | undefined> = {};
+  for (const key of ISOLATED_EXTERNAL_ENV_KEYS) {
+    prevOptional[key] = process.env[key];
+    delete process.env[key];
+  }
   process.env.GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash';
   process.env.GEMINI_FALLBACK_MODEL = 'gemini-3.6-flash';
   delete process.env.GEMINI_FALLBACK_MODELS;
@@ -148,6 +200,10 @@ function withProductionModels<T>(fn: () => Promise<T>): Promise<T> {
     else process.env.GEMINI_FALLBACK_MODEL = prevFallback;
     if (prevFallbacks === undefined) delete process.env.GEMINI_FALLBACK_MODELS;
     else process.env.GEMINI_FALLBACK_MODELS = prevFallbacks;
+    for (const key of ISOLATED_EXTERNAL_ENV_KEYS) {
+      if (prevOptional[key] === undefined) delete process.env[key];
+      else process.env[key] = prevOptional[key];
+    }
   });
 }
 
@@ -410,11 +466,8 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
   it('enforces strict overall endpoint deadline across auth, crawl, generation, and response handling', async () => {
     await withProductionModels(async () => {
       const realFetch = globalThis.fetch;
-      const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-      const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
       const fbCfg = getFirebaseConfig();
-      const testToken = signTestFirebaseJwt(privPem, fbCfg.projectId, 'uid_deadline_tester');
+      const { token: testToken } = createTestAuthFixture(fbCfg.projectId, 'uid_deadline_tester');
       const prevApiKey = process.env.GEMINI_API_KEY;
       process.env.GEMINI_API_KEY = 'test-sentinel-key-not-logged';
 
@@ -429,9 +482,9 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
           if (authStallMode) {
             await new Promise((r) => setTimeout(r, 300));
           }
-          return new Response(JSON.stringify({ 'test-kid': pubPem }), {
+          return new Response(JSON.stringify(testCertRegistry), {
             status: 200,
-            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=1' },
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=60' },
           });
         }
         if (urlStr.includes('generativelanguage.googleapis.com')) {
@@ -460,7 +513,10 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        return realFetch(input, init);
+        if (isLocalLoopbackUrl(urlStr)) {
+          return realFetch(input, init);
+        }
+        throw new Error(`Unexpected external fetch blocked in test: ${urlStr}`);
       }) as typeof fetch;
 
       const app = createApp({ optimizeEndpointDeadlineMs: 120 });
@@ -550,7 +606,7 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         globalThis.fetch = realFetch;
         if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
         else process.env.GEMINI_API_KEY = prevApiKey;
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await closeHttpServer(server);
       }
     });
   });
@@ -558,11 +614,8 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
   it('prevents duplicate concurrent optimization requests (429) and preserves saved drafts on failure', async () => {
     await withProductionModels(async () => {
       const realFetch = globalThis.fetch;
-      const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-      const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
       const fbCfg = getFirebaseConfig();
-      const testToken = signTestFirebaseJwt(privPem, fbCfg.projectId, 'uid_lock_tester');
+      const { token: testToken } = createTestAuthFixture(fbCfg.projectId, 'uid_lock_tester');
       const prevApiKey = process.env.GEMINI_API_KEY;
       process.env.GEMINI_API_KEY = 'test-sentinel-key-not-logged';
 
@@ -580,7 +633,7 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         const urlStr =
           typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (urlStr.startsWith('https://www.googleapis.com/robot/v1/metadata/x509/')) {
-          return new Response(JSON.stringify({ 'test-kid': pubPem }), {
+          return new Response(JSON.stringify(testCertRegistry), {
             status: 200,
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=3600' },
           });
@@ -588,15 +641,32 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         if (urlStr.includes('generativelanguage.googleapis.com')) {
           onGeminiStart?.();
           if (holdRequests) {
-            await new Promise<void>((resolve) => {
-              releaseHandlers.push(resolve);
+            await new Promise<void>((resolve, reject) => {
+              const release = () => {
+                init?.signal?.removeEventListener('abort', onAbort);
+                resolve();
+              };
+              const onAbort = () => {
+                const idx = releaseHandlers.indexOf(release);
+                if (idx >= 0) releaseHandlers.splice(idx, 1);
+                reject(new DOMException('Aborted', 'AbortError'));
+              };
+              if (init?.signal?.aborted) {
+                reject(new DOMException('Aborted', 'AbortError'));
+                return;
+              }
+              init?.signal?.addEventListener('abort', onAbort, { once: true });
+              releaseHandlers.push(release);
             });
           }
           if (failUpstream504) {
-            return new Response(JSON.stringify({ error: { status: 'DEADLINE_EXCEEDED', message: 'timeout' } }), {
-              status: 504,
-              headers: { 'Content-Type': 'application/json' },
-            });
+            return new Response(
+              JSON.stringify({ error: { status: 'DEADLINE_EXCEEDED', message: 'timeout' } }),
+              {
+                status: 504,
+                headers: { 'Content-Type': 'application/json' },
+              }
+            );
           }
           return new Response(
             JSON.stringify({
@@ -611,7 +681,10 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        return realFetch(input, init);
+        if (isLocalLoopbackUrl(urlStr)) {
+          return realFetch(input, init);
+        }
+        throw new Error(`Unexpected external fetch blocked in test: ${urlStr}`);
       }) as typeof fetch;
 
       const app = createApp();
@@ -623,9 +696,18 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         assert.ok(addr && typeof addr === 'object');
         const base = `http://127.0.0.1:${addr.port}`;
 
-        const startedGate = new Promise<void>((resolve) => {
-          onGeminiStart = resolve;
+        let startedTimer: ReturnType<typeof setTimeout> | undefined;
+        let markStarted!: () => void;
+        const startedGate = new Promise<void>((resolve, reject) => {
+          markStarted = () => {
+            if (startedTimer) clearTimeout(startedTimer);
+            resolve();
+          };
+          startedTimer = setTimeout(() => {
+            reject(new Error('Timed out after 3000ms waiting for Gemini request to start'));
+          }, 3000);
         });
+        onGeminiStart = markStarted;
 
         const body = JSON.stringify({
           entityType: 'page',
@@ -640,7 +722,16 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testToken}` },
           body,
         });
-        await startedGate;
+        await Promise.race([
+          startedGate,
+          req1.then(async (earlyRes) => {
+            if (startedTimer) clearTimeout(startedTimer);
+            const detail = await earlyRes.text();
+            throw new Error(
+              `Request returned HTTP ${earlyRes.status} before reaching Gemini: ${detail}`
+            );
+          }),
+        ]);
 
         const dupRes = await realFetch(`${base}/api/ai/optimize`, {
           method: 'POST',
@@ -724,10 +815,12 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         assert.ok(viewSource.includes('generatingRef.current || generating'));
         assert.equal(JSON.stringify(existingDrafts), snapshotBefore);
       } finally {
+        holdRequests = false;
+        flushReleases();
         globalThis.fetch = realFetch;
         if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
         else process.env.GEMINI_API_KEY = prevApiKey;
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await closeHttpServer(server);
       }
     });
   });
@@ -735,11 +828,8 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
   it('preserves the four existing Gemini workflows (/keywords, /keyword-map, /keyword-competitor, /recommendations)', async () => {
     await withProductionModels(async () => {
       const realFetch = globalThis.fetch;
-      const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-      const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
-      const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
       const fbCfg = getFirebaseConfig();
-      const testToken = signTestFirebaseJwt(privPem, fbCfg.projectId, 'uid_compat_tester');
+      const { token: testToken } = createTestAuthFixture(fbCfg.projectId, 'uid_compat_tester');
       const prevApiKey = process.env.GEMINI_API_KEY;
       process.env.GEMINI_API_KEY = 'test-sentinel-key-not-logged';
 
@@ -747,7 +837,7 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         const urlStr =
           typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         if (urlStr.startsWith('https://www.googleapis.com/robot/v1/metadata/x509/')) {
-          return new Response(JSON.stringify({ 'test-kid': pubPem }), {
+          return new Response(JSON.stringify(testCertRegistry), {
             status: 200,
             headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=3600' },
           });
@@ -869,7 +959,10 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
-        return realFetch(input, init);
+        if (isLocalLoopbackUrl(urlStr)) {
+          return realFetch(input, init);
+        }
+        throw new Error(`Unexpected external fetch blocked in test: ${urlStr}`);
       }) as typeof fetch;
 
       const app = createApp();
@@ -947,7 +1040,7 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
         globalThis.fetch = realFetch;
         if (prevApiKey === undefined) delete process.env.GEMINI_API_KEY;
         else process.env.GEMINI_API_KEY = prevApiKey;
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await closeHttpServer(server);
       }
     });
   });
