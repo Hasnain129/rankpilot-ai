@@ -270,14 +270,19 @@ function extractSchemaTypes($: cheerio.CheerioAPI): string[] {
   return Array.from(types).slice(0, 12);
 }
 
-export async function inspectPageRaw(targetUrl: string, probeLinksLimit = 4): Promise<{
+export async function inspectPageRaw(
+  targetUrl: string,
+  probeLinksLimit = 4,
+  timeoutMs = 9000
+): Promise<{
   page: CrawledPageReport;
   discoveredInternalLinks: string[];
 }> {
   const parsedUrl = await validatePublicHttpUrl(targetUrl);
   const startTime = Date.now();
+  const effectiveTimeoutMs = Math.max(1000, Math.min(30_000, Math.round(timeoutMs || 9000)));
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
 
   let html = '';
   let httpStatus = 0;

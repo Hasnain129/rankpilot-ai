@@ -1,22 +1,11 @@
 import { auth } from './firebase';
+import { ApiRequestError, performAuthorizedFetch } from './apiClientCore';
 
-export class ApiRequestError extends Error {
-  status: number;
-  code?: string;
-  data?: Record<string, unknown>;
-
-  constructor(message: string, status: number, data?: Record<string, unknown>) {
-    super(message);
-    this.name = 'ApiRequestError';
-    this.status = status;
-    this.code = typeof data?.code === 'string' ? data.code : undefined;
-    this.data = data;
-  }
-}
+export { ApiRequestError };
 
 export async function apiFetch<T = unknown>(
   url: string,
-  options: RequestInit & { googleAccessToken?: string | null } = {}
+  options: RequestInit & { googleAccessToken?: string | null; timeoutMs?: number } = {}
 ): Promise<T> {
   const user = auth.currentUser;
   if (!user) {
@@ -39,23 +28,6 @@ export async function apiFetch<T = unknown>(
     headers.set('X-Google-Access-Token', options.googleAccessToken);
   }
 
-  const { googleAccessToken: _gsc, ...fetchOpts } = options;
-  const res = await fetch(url, { ...fetchOpts, headers });
-  const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try {
-    json = text ? JSON.parse(text) : {};
-  } catch {
-    throw new ApiRequestError(`Server returned an invalid response (${res.status}).`, res.status);
-  }
-
-  if (!res.ok) {
-    throw new ApiRequestError(
-      String(json.error || `Request failed with status ${res.status}.`),
-      res.status,
-      json
-    );
-  }
-
-  return json as T;
+  const { googleAccessToken: _gsc, ...restOptions } = options;
+  return performAuthorizedFetch<T>(url, { ...restOptions, headers });
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { GenerateContentParameters, GenerateContentResponse, GoogleGenAI, ThinkingLevel } from '@google/genai';
 
 const MIN_GEMINI_DEADLINE_MS = 10_000;
@@ -86,6 +87,7 @@ export interface GeminiAttemptSummary {
   status: number;
   apiStatus: string;
   attempts: number;
+  durationMs?: number;
   detail?: string;
 }
 
@@ -99,6 +101,8 @@ export class GeminiClassifiedError extends Error {
   model?: string;
   retryCount: number;
   fallbackUsed: boolean;
+  correlationId?: string;
+  durationMs?: number;
   attemptsSummary: GeminiAttemptSummary[];
 
   constructor(
@@ -106,6 +110,8 @@ export class GeminiClassifiedError extends Error {
       model?: string;
       retryCount?: number;
       fallbackUsed?: boolean;
+      correlationId?: string;
+      durationMs?: number;
       attemptsSummary?: GeminiAttemptSummary[];
     }
   ) {
@@ -120,6 +126,8 @@ export class GeminiClassifiedError extends Error {
     this.model = info.model;
     this.retryCount = info.retryCount ?? 0;
     this.fallbackUsed = info.fallbackUsed ?? false;
+    this.correlationId = info.correlationId;
+    this.durationMs = info.durationMs;
     this.attemptsSummary = info.attemptsSummary ?? [];
   }
 }
@@ -428,6 +436,7 @@ export function extractGeminiError(err: unknown): {
   status: number;
   message: string;
   retryAfterSeconds?: number;
+  correlationId?: string;
   attemptsSummary?: GeminiAttemptSummary[];
 } {
   const info = classifyGeminiError(err);
@@ -435,6 +444,8 @@ export function extractGeminiError(err: unknown): {
     info.retryAfterMs && info.retryAfterMs > 0
       ? Math.max(1, Math.ceil(info.retryAfterMs / 1000))
       : undefined;
+  const correlationId =
+    err instanceof GeminiClassifiedError && err.correlationId ? err.correlationId : undefined;
   const attemptsSummary =
     err instanceof GeminiClassifiedError && err.attemptsSummary.length > 0
       ? err.attemptsSummary
@@ -443,12 +454,15 @@ export function extractGeminiError(err: unknown): {
     status: info.status,
     message: info.message,
     retryAfterSeconds,
+    correlationId,
     attemptsSummary,
   };
 }
 
-export interface GeminiGenerateOptions {
+export interface GeminiGenerateOptions<T = undefined> {
   operation: string;
+  endpoint?: string;
+  correlationId?: string;
   contents: GenerateContentParameters['contents'];
   config?: GenerateContentParameters['config'];
   primaryModel?: string;
@@ -461,16 +475,21 @@ export interface GeminiGenerateOptions {
   perCallTimeoutMs?: number;
   totalBudgetMs?: number;
   preferLowThinking?: boolean;
+  parseResponse?: (response: GenerateContentResponse) => T;
   client?: GoogleGenAI;
   sleepFn?: (ms: number) => Promise<void>;
   randomFn?: () => number;
 }
 
-export interface GeminiGenerateResult {
+export interface GeminiGenerateResult<T = undefined> {
   response: GenerateContentResponse;
+  parsed: T;
   modelUsed: string;
   retryCount: number;
   fallbackUsed: boolean;
+  correlationId: string;
+  durationMs: number;
+  attemptsSummary: GeminiAttemptSummary[];
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -526,16 +545,30 @@ export function parseAndValidateGeminiJson<T>(
   return validator(parsed as Record<string, unknown>);
 }
 
-export async function generateGeminiContentWithFallback(
-  options: GeminiGenerateOptions
-): Promise<GeminiGenerateResult> {
+function measureContentChars(value: unknown): number {
+  if (!value) return 0;
+  if (typeof value === 'string') return value.length;
+  if (Array.isArray(value)) {
+    return value.reduce((sum, item) => sum + measureContentChars(item), 0);
+  }
+  if (typeof value === 'object') {
+    const obj = value as { text?: unknown; parts?: unknown };
+    let total = 0;
+    if (typeof obj.text === 'string') total += obj.text.length;
+    if (obj.parts !== undefined) total += measureContentChars(obj.parts);
+    return total;
+  }
+  return 0;
+}
+
+export async function generateGeminiContentWithFallback<T = undefined>(
+  options: GeminiGenerateOptions<T>
+): Promise<GeminiGenerateResult<T>> {
   const configured = getConfiguredGeminiModels();
   const primaryModel = options.primaryModel?.trim() || configured.primaryModel;
-  const fallbackModels = (
-    options.fallbackModels
-      ? options.fallbackModels.map((m) => m.trim()).filter((m) => m.length > 0 && m !== primaryModel)
-      : configured.fallbackModels
-  );
+  const fallbackModels = options.fallbackModels
+    ? options.fallbackModels.map((m) => m.trim()).filter((m) => m.length > 0 && m !== primaryModel)
+    : configured.fallbackModels;
 
   const modelsToTry = [primaryModel, ...Array.from(new Set(fallbackModels))];
   const hasFallbacks = modelsToTry.length > 1;
@@ -555,6 +588,10 @@ export async function generateGeminiContentWithFallback(
     ? Math.max(MIN_GEMINI_DEADLINE_MS, options.totalBudgetMs)
     : undefined;
   const startedAt = Date.now();
+  const correlationId = options.correlationId?.trim() || crypto.randomUUID().slice(0, 8);
+  const endpointName = options.endpoint || options.operation;
+  const promptChars =
+    measureContentChars(options.contents) + measureContentChars(options.config?.systemInstruction);
 
   const ai = options.client ?? getGeminiClient();
   const sleep = options.sleepFn ?? defaultSleep;
@@ -565,7 +602,12 @@ export async function generateGeminiContentWithFallback(
   let lastModel = primaryModel;
   const attemptsSummary: GeminiAttemptSummary[] = [];
 
+  const callerAbortSignal = options.config?.abortSignal;
+
   for (let modelIndex = 0; modelIndex < modelsToTry.length; modelIndex++) {
+    if (callerAbortSignal?.aborted) {
+      break;
+    }
     if (totalBudgetMs !== undefined) {
       const remaining = totalBudgetMs - (Date.now() - startedAt);
       if (remaining < MIN_GEMINI_DEADLINE_MS) {
@@ -582,11 +624,14 @@ export async function generateGeminiContentWithFallback(
       console.info(
         '[Gemini]',
         JSON.stringify({
+          correlationId,
+          endpoint: endpointName,
           operation: options.operation,
           fromModel: modelsToTry[modelIndex - 1],
           toModel: model,
           previousStatus: lastClassified?.status ?? null,
           retryCount: totalRetries,
+          elapsedMs: Date.now() - startedAt,
           fallbackOutcome: 'attempting',
         })
       );
@@ -595,6 +640,7 @@ export async function generateGeminiContentWithFallback(
     let modelAttempts = 0;
     let modelLastStatus = 500;
     let modelLastApiStatus = 'INTERNAL';
+    let modelDurationMs = 0;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       let callTimeoutMs = perCallTimeoutMs;
@@ -606,10 +652,19 @@ export async function generateGeminiContentWithFallback(
         callTimeoutMs = Math.max(MIN_GEMINI_DEADLINE_MS, Math.min(perCallTimeoutMs, remaining));
       }
 
+      if (callerAbortSignal?.aborted) {
+        break;
+      }
+
       modelAttempts = attempt;
+      const attemptStartedAt = Date.now();
+      const perCallSignal = AbortSignal.timeout(callTimeoutMs);
+      const effectiveAbortSignal = callerAbortSignal
+        ? AbortSignal.any([callerAbortSignal, perCallSignal])
+        : perCallSignal;
       const attemptConfig: GenerateContentParameters['config'] = {
         ...(options.config || {}),
-        abortSignal: options.config?.abortSignal ?? AbortSignal.timeout(callTimeoutMs),
+        abortSignal: effectiveAbortSignal,
         httpOptions: {
           ...(options.config?.httpOptions || {}),
           timeout: options.config?.httpOptions?.timeout ?? callTimeoutMs,
@@ -628,36 +683,57 @@ export async function generateGeminiContentWithFallback(
           config: attemptConfig,
         });
 
+        const parsed = options.parseResponse
+          ? options.parseResponse(response)
+          : (undefined as T);
+
+        const attemptDurationMs = Date.now() - attemptStartedAt;
+        const totalDurationMs = Date.now() - startedAt;
+        const outputChars = typeof response.text === 'string' ? response.text.length : 0;
+
         attemptsSummary.push({
           model,
           status: 200,
           apiStatus: 'OK',
           attempts: modelAttempts,
+          durationMs: attemptDurationMs,
         });
 
-        if (isFallback || totalRetries > 0) {
-          console.info(
-            '[Gemini]',
-            JSON.stringify({
-              operation: options.operation,
-              model,
-              httpStatus: 200,
-              attempt,
-              retryCount: totalRetries,
-              fallbackUsed: isFallback,
-              fallbackOutcome: isFallback ? 'succeeded' : 'not_needed',
-              attemptsSummary,
-            })
-          );
-        }
+        console.info(
+          '[Gemini]',
+          JSON.stringify({
+            correlationId,
+            endpoint: endpointName,
+            operation: options.operation,
+            model,
+            httpStatus: 200,
+            attempt,
+            durationMs: totalDurationMs,
+            attemptDurationMs,
+            retryCount: totalRetries,
+            fallbackUsed: isFallback,
+            fallbackOutcome: isFallback ? 'succeeded' : 'not_needed',
+            promptChars,
+            outputChars,
+            promptTokens: response.usageMetadata?.promptTokenCount ?? null,
+            outputTokens: response.usageMetadata?.candidatesTokenCount ?? null,
+            attemptsSummary,
+          })
+        );
 
         return {
           response,
+          parsed,
           modelUsed: model,
           retryCount: totalRetries,
           fallbackUsed: isFallback,
+          correlationId,
+          durationMs: totalDurationMs,
+          attemptsSummary,
         };
       } catch (err) {
+        const attemptDurationMs = Date.now() - attemptStartedAt;
+        modelDurationMs += attemptDurationMs;
         const classified = classifyGeminiError(err);
         lastClassified = classified;
         modelLastStatus = classified.status;
@@ -666,7 +742,10 @@ export async function generateGeminiContentWithFallback(
         const retryAfterTooLong =
           classified.retryAfterMs !== undefined && classified.retryAfterMs > maxRetryAfterWaitMs;
         let willRetrySameModel =
-          classified.retryable && !retryAfterTooLong && attempt < maxAttempts;
+          !callerAbortSignal?.aborted &&
+          classified.retryable &&
+          !retryAfterTooLong &&
+          attempt < maxAttempts;
 
         let nextDelayMs: number | undefined;
         if (willRetrySameModel) {
@@ -689,13 +768,18 @@ export async function generateGeminiContentWithFallback(
         console.warn(
           '[Gemini]',
           JSON.stringify({
+            correlationId,
+            endpoint: endpointName,
             operation: options.operation,
             model,
             httpStatus: classified.status,
             apiStatus: classified.apiStatus,
             attempt,
             maxAttempts,
+            attemptDurationMs,
+            elapsedMs: Date.now() - startedAt,
             retryCount: totalRetries,
+            promptChars,
             isQuotaExhausted: classified.isQuotaExhausted,
             retryAfterMs: classified.retryAfterMs ?? null,
             willRetrySameModel,
@@ -721,23 +805,37 @@ export async function generateGeminiContentWithFallback(
         status: modelLastStatus,
         apiStatus: modelLastApiStatus,
         attempts: modelAttempts,
+        durationMs: modelDurationMs,
       });
     }
 
     const hasNextModel = modelIndex < modelsToTry.length - 1;
-    if (!hasNextModel || !lastClassified?.canFallback) {
+    if (callerAbortSignal?.aborted || !hasNextModel || !lastClassified?.canFallback) {
       break;
     }
   }
 
-  const baseInfo = lastClassified || {
-    status: 500,
-    apiStatus: 'INTERNAL',
-    message: 'Unexpected backend error while communicating with Gemini AI.',
-    retryable: false,
-    canFallback: false,
-    isQuotaExhausted: false,
-  };
+  const totalDurationMs = Date.now() - startedAt;
+  const baseInfo =
+    lastClassified ||
+    (callerAbortSignal?.aborted ||
+    (totalBudgetMs !== undefined && totalDurationMs + MIN_GEMINI_DEADLINE_MS > totalBudgetMs)
+      ? {
+          status: 504,
+          apiStatus: 'DEADLINE_EXCEEDED',
+          message: 'Gemini AI request timed out before completing (504). Please try again shortly.',
+          retryable: true,
+          canFallback: false,
+          isQuotaExhausted: false,
+        }
+      : {
+          status: 500,
+          apiStatus: 'INTERNAL',
+          message: 'Unexpected backend error while communicating with Gemini AI.',
+          retryable: false,
+          canFallback: false,
+          isQuotaExhausted: false,
+        });
   const attemptDetail =
     attemptsSummary.length > 0
       ? ` Attempted: ${attemptsSummary.map((a) => `${a.model} (${a.status} x${a.attempts})`).join(', ')}.`
@@ -749,19 +847,25 @@ export async function generateGeminiContentWithFallback(
     model: lastModel,
     retryCount: totalRetries,
     fallbackUsed: modelsToTry.length > 1 && lastModel !== primaryModel,
+    correlationId,
+    durationMs: totalDurationMs,
     attemptsSummary,
   });
 
   console.error(
     '[Gemini]',
     JSON.stringify({
+      correlationId,
+      endpoint: endpointName,
       operation: options.operation,
       model: finalError.model,
       httpStatus: finalError.status,
       apiStatus: finalError.apiStatus,
+      durationMs: totalDurationMs,
       retryCount: finalError.retryCount,
       fallbackUsed: finalError.fallbackUsed,
       fallbackOutcome: finalError.fallbackUsed ? 'failed' : 'not_attempted',
+      promptChars,
       attemptsSummary: finalError.attemptsSummary,
     })
   );

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCheck,
@@ -169,6 +169,7 @@ interface ModelAttemptInfo {
   apiStatus?: string;
   attempts: number;
   detail?: string;
+  durationMs?: number;
 }
 
 export function OptimizationCenterView({
@@ -216,7 +217,9 @@ export function OptimizationCenterView({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const [actionError, setActionError] = useState<string | null>(null);
+  const [errorCorrelationId, setErrorCorrelationId] = useState<string | null>(null);
   const [errorAttempts, setErrorAttempts] = useState<ModelAttemptInfo[]>([]);
+  const generatingRef = useRef(false);
   const [lastActionFeedback, setLastActionFeedback] = useState<{
     message: string;
     tone: 'success' | 'info' | 'warning';
@@ -482,7 +485,10 @@ export function OptimizationCenterView({
 
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (generatingRef.current || generating) return;
+
     setActionError(null);
+    setErrorCorrelationId(null);
     setErrorAttempts([]);
     setLastActionFeedback(null);
 
@@ -493,6 +499,7 @@ export function OptimizationCenterView({
       return;
     }
 
+    generatingRef.current = true;
     setGenerating(true);
     try {
       const data = await apiFetch<{
@@ -501,9 +508,11 @@ export function OptimizationCenterView({
         internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
         faqSchemaJson?: string;
         aiNotes?: string;
-        meta?: { modelUsed?: string };
+        correlationId?: string;
+        meta?: { modelUsed?: string; correlationId?: string };
       }>('/api/ai/optimize', {
         method: 'POST',
+        timeoutMs: 55_000,
         body: JSON.stringify({
           entityType: chosen?.entityType || 'url',
           targetUrl: resolvedUrl,
@@ -553,11 +562,17 @@ export function OptimizationCenterView({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to generate SEO suggestions.';
       setActionError(msg);
-      if (err instanceof ApiRequestError && Array.isArray(err.data?.modelAttempts)) {
-        setErrorAttempts(err.data.modelAttempts as ModelAttemptInfo[]);
+      if (err instanceof ApiRequestError) {
+        if (typeof err.data?.correlationId === 'string') {
+          setErrorCorrelationId(err.data.correlationId);
+        }
+        if (Array.isArray(err.data?.modelAttempts)) {
+          setErrorAttempts(err.data.modelAttempts as ModelAttemptInfo[]);
+        }
       }
       toast({ title: 'SEO generation failed', description: msg, variant: 'error' });
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   };
@@ -1334,21 +1349,30 @@ export function OptimizationCenterView({
           {actionError && (
             <div className="space-y-2">
               <ErrorBanner message={actionError} />
-              {errorAttempts.length > 0 && (
-                <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-                  <span className="font-medium text-slate-700 dark:text-slate-300">
-                    Model attempts:{' '}
-                  </span>
-                  <span className="font-mono">
-                    {errorAttempts
-                      .map(
-                        (a) =>
-                          `${a.model} -> HTTP ${a.status} (${a.attempts}x${
-                            a.detail ? `, ${a.detail}` : ''
-                          })`
-                      )
-                      .join(' · ')}
-                  </span>
+              {(errorAttempts.length > 0 || errorCorrelationId) && (
+                <div className="rounded-lg border border-slate-200 bg-white px-4 py-2.5 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {errorAttempts.length > 0 && (
+                    <div>
+                      <span className="font-medium text-slate-700 dark:text-slate-300">
+                        Model attempts:{' '}
+                      </span>
+                      <span className="font-mono">
+                        {errorAttempts
+                          .map(
+                            (a) =>
+                              `${a.model} -> HTTP ${a.status} (${a.attempts}x${
+                                a.durationMs !== undefined ? `, ${Math.round(a.durationMs / 1000)}s` : ''
+                              })`
+                          )
+                          .join(' · ')}
+                      </span>
+                    </div>
+                  )}
+                  {errorCorrelationId && (
+                    <div className="font-mono text-slate-500 dark:text-slate-400">
+                      Ref: {errorCorrelationId}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

@@ -1,6 +1,7 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import * as cheerio from 'cheerio';
-import { Type } from '@google/genai';
+import { type GoogleGenAI, Type } from '@google/genai';
 import {
   GeminiClassifiedError,
   extractGeminiError,
@@ -98,11 +99,415 @@ function stripHtmlToText(input: unknown, maxLen: number): string {
   }
 }
 
-export function createApp() {
+export interface OptimizeOnPageInput {
+  entityType?: string;
+  targetUrl: string;
+  targetKeyword?: string;
+  currentTitle?: string;
+  currentDescription?: string;
+  currentShortDescription?: string;
+  currentSeoTitle?: string;
+  currentSeoDescription?: string;
+  missingAltCount?: number;
+  siteInventory?: Array<{ title: string; url: string }>;
+}
+
+export const OPTIMIZE_ENDPOINT_DEADLINE_MS = 51_000;
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error
+        ? signal.reason
+        : new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+export async function runOnPageSeoOptimization(
+  input: OptimizeOnPageInput,
+  deps: {
+    correlationId?: string;
+    client?: GoogleGenAI;
+    inspectPageFn?: typeof inspectPageRaw;
+    deadlineAt?: number;
+    deadlineSignal?: AbortSignal;
+    totalEndpointBudgetMs?: number;
+  } = {}
+) {
+  const correlationId = deps.correlationId?.trim() || crypto.randomUUID().slice(0, 8);
+  const inspectFn = deps.inspectPageFn ?? inspectPageRaw;
+  const targetUrl = input.targetUrl;
+
+  if (deps.deadlineSignal?.aborted) {
+    throw new GeminiClassifiedError({
+      status: 504,
+      apiStatus: 'ENDPOINT_DEADLINE_EXCEEDED',
+      message: 'On-Page SEO optimization exceeded the overall request deadline (504). Please try again shortly.',
+      retryable: false,
+      canFallback: false,
+      isQuotaExhausted: false,
+      correlationId,
+    });
+  }
+
+  const cleanTitle = stripHtmlToText(input.currentTitle, 220);
+  const cleanSeoTitle = stripHtmlToText(input.currentSeoTitle, 220);
+  const cleanSeoDescription = stripHtmlToText(input.currentSeoDescription, 400);
+  const cleanShortDesc = stripHtmlToText(input.currentShortDescription, 400);
+  const cleanDesc = stripHtmlToText(input.currentDescription, 1200);
+  const effectiveKeyword = stripHtmlToText(input.targetKeyword || cleanTitle, 160);
+
+  // Conditionally enrich context only when metadata/body is sparse, with a true 3.5s abort deadline
+  let liveExcerpt = '';
+  let liveH1 = '';
+  let missingImgSample: string[] = [];
+  let crawlMs = 0;
+  const needsLiveCrawl =
+    cleanDesc.length < 120 || (!cleanSeoTitle && !cleanSeoDescription);
+  if (needsLiveCrawl) {
+    const crawlStart = Date.now();
+    const crawlTimeoutMs =
+      deps.deadlineAt !== undefined
+        ? Math.max(250, Math.min(3500, deps.deadlineAt - Date.now()))
+        : 3500;
+    try {
+      const raw = await raceWithAbort(
+        inspectFn(targetUrl, 0, crawlTimeoutMs),
+        deps.deadlineSignal
+      );
+      liveExcerpt = stripHtmlToText(raw.page.bodyExcerpt, 900);
+      liveH1 = stripHtmlToText(raw.page.h1, 180);
+      missingImgSample = (raw.page.imageAltsMissingSample || []).slice(0, 3);
+    } catch {
+      if (deps.deadlineSignal?.aborted) {
+        throw new GeminiClassifiedError({
+          status: 504,
+          apiStatus: 'ENDPOINT_DEADLINE_EXCEEDED',
+          message: 'On-Page SEO optimization exceeded the overall request deadline (504). Please try again shortly.',
+          retryable: false,
+          canFallback: false,
+          isQuotaExhausted: false,
+          correlationId,
+        });
+      }
+      // Fallback cleanly to provided fields when live fetch times out or is blocked
+    } finally {
+      crawlMs = Date.now() - crawlStart;
+    }
+  }
+
+  const bodyContext = cleanDesc || liveExcerpt || 'No body copy provided';
+  const inventoryList = (Array.isArray(input.siteInventory) ? input.siteInventory : [])
+    .filter((i) => i?.url && i?.title && i.url !== targetUrl)
+    .slice(0, 6);
+
+  const normalizedEntityType = String(input.entityType || 'page').toLowerCase();
+  const includeShortDesc = normalizedEntityType === 'product' || cleanShortDesc.length > 0;
+  const configuredModels = getConfiguredGeminiModels();
+
+  const schemaProperties: Record<string, { type: Type; items?: Record<string, unknown> }> = {
+    focusKeyword: { type: Type.STRING },
+    optimizedTitle: { type: Type.STRING },
+    optimizedSeoTitle: { type: Type.STRING },
+    optimizedSeoDescription: { type: Type.STRING },
+    ...(includeShortDesc ? { optimizedShortDescription: { type: Type.STRING } } : {}),
+    optimizedDescription: { type: Type.STRING },
+    headingSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+    imageAltSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+    faqs: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          question: { type: Type.STRING },
+          answer: { type: Type.STRING },
+        },
+        required: ['question', 'answer'],
+      },
+    },
+    aiNotes: { type: Type.STRING },
+  };
+
+  const schemaRequired = [
+    'focusKeyword',
+    'optimizedTitle',
+    'optimizedSeoTitle',
+    'optimizedSeoDescription',
+    ...(includeShortDesc ? ['optimizedShortDescription'] : []),
+    'optimizedDescription',
+    'headingSuggestions',
+    'imageAltSuggestions',
+    'faqs',
+    'aiNotes',
+  ];
+
+  if (inventoryList.length > 0) {
+    schemaProperties.internalLinksSuggested = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          anchorText: { type: Type.STRING },
+          targetUrl: { type: Type.STRING },
+          reason: { type: Type.STRING },
+        },
+        required: ['anchorText', 'targetUrl', 'reason'],
+      },
+    };
+    schemaRequired.push('internalLinksSuggested');
+  }
+
+  const allowedUrls = new Set(inventoryList.map((i) => i.url));
+
+  const endpointRemainingMs =
+    deps.deadlineAt !== undefined ? deps.deadlineAt - Date.now() : undefined;
+  const remainingEndpointBudgetMs =
+    endpointRemainingMs !== undefined ? Math.max(0, endpointRemainingMs - 500) : 46_000;
+  const geminiBudgetMs = Math.min(46_000, remainingEndpointBudgetMs);
+  const enforceMinGeminiBudgetFloor =
+    deps.totalEndpointBudgetMs === undefined || deps.totalEndpointBudgetMs >= 10_000;
+  if (
+    deps.deadlineSignal?.aborted ||
+    (endpointRemainingMs !== undefined && endpointRemainingMs <= 0) ||
+    (enforceMinGeminiBudgetFloor &&
+      endpointRemainingMs !== undefined &&
+      remainingEndpointBudgetMs < 10_000)
+  ) {
+    throw new GeminiClassifiedError({
+      status: 504,
+      apiStatus: 'ENDPOINT_DEADLINE_EXCEEDED',
+      message: 'On-Page SEO optimization exceeded the overall request deadline (504). Please try again shortly.',
+      retryable: false,
+      canFallback: false,
+      isQuotaExhausted: false,
+      correlationId,
+    });
+  }
+
+  const generationResult = await generateGeminiContentWithFallback({
+    operation: 'seo_optimize',
+    endpoint: '/api/ai/optimize',
+    correlationId,
+    client: deps.client,
+    primaryModel: configuredModels.primaryModel,
+    fallbackModels: configuredModels.fallbackModels,
+    preferLowThinking: true,
+    perCallTimeoutMs: 22_000,
+    totalBudgetMs: geminiBudgetMs,
+    maxPrimaryAttempts: 1,
+    maxFallbackAttempts: 1,
+    contents: `Optimize on-page SEO for this ${input.entityType || 'page'}:
+URL: ${targetUrl}
+Focus Keyword: "${effectiveKeyword}"
+Current Title: "${cleanTitle || 'Not set'}"
+Current H1: "${liveH1 || 'Not set'}"
+Current SEO Meta Title: "${cleanSeoTitle || 'Not set'}"
+Current SEO Meta Description: "${cleanSeoDescription || 'Not set'}"${
+      includeShortDesc ? `\nShort Summary: "${cleanShortDesc || 'None'}"` : ''
+    }
+Page Excerpt: "${bodyContext.slice(0, 900)}"
+Missing Image Alts: ${Number(input.missingAltCount) || 0}${
+      missingImgSample.length ? ` (${missingImgSample.join(', ')})` : ''
+    }${
+      inventoryList.length > 0
+        ? `\nAvailable Internal Pages (suggest up to 3 links using ONLY these exact URLs):\n${inventoryList
+            .map((item) => `- ${stripHtmlToText(item.title, 70)}: ${item.url}`)
+            .join('\n')}`
+        : ''
+    }
+
+Rules:
+- optimizedSeoTitle: 50-60 chars, high CTR, include focus keyword.
+- optimizedSeoDescription: 135-155 chars with clear benefit and CTA.
+- optimizedDescription: clean semantic HTML (<p>, <h2>, <ul>, <li>), 600-1,200 chars, natural keyword placement.
+- headingSuggestions: 3-4 concise H2/H3 improvements.
+- imageAltSuggestions: up to 3 descriptive alt texts (or [] if 0 missing).
+- faqs: 2 concise high-intent Q&A items.
+- aiNotes: 1-2 concise sentences explaining key improvements.`,
+    config: {
+      ...(deps.deadlineSignal ? { abortSignal: deps.deadlineSignal } : {}),
+      systemInstruction:
+        'You are an on-page SEO specialist. Return strictly valid JSON matching the schema. Be concise and never invent internal URLs.',
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: schemaProperties,
+        required: schemaRequired,
+      },
+    },
+    parseResponse: (resp) =>
+      parseAndValidateGeminiJson(resp.text, (obj) => {
+        const title = String(obj.optimizedTitle || cleanTitle || '').trim();
+        const seoTitle = String(obj.optimizedSeoTitle || '').trim();
+        const seoDesc = String(obj.optimizedSeoDescription || '').trim();
+        const bodyDesc = String(obj.optimizedDescription || '').trim();
+        if (!title || !seoTitle || !seoDesc || !bodyDesc) {
+          throw new GeminiClassifiedError({
+            status: 502,
+            apiStatus: 'INVALID_RESPONSE',
+            message: 'Gemini AI returned incomplete on-page SEO optimization fields.',
+            retryable: true,
+            canFallback: true,
+            isQuotaExhausted: false,
+          });
+        }
+
+        const rawLinks = Array.isArray(obj.internalLinksSuggested)
+          ? obj.internalLinksSuggested
+          : [];
+        const internalLinksSuggested = rawLinks
+          .filter(
+            (l): l is { anchorText: string; targetUrl: string; reason: string } =>
+              Boolean(
+                l &&
+                  typeof l === 'object' &&
+                  'targetUrl' in l &&
+                  l.targetUrl &&
+                  allowedUrls.has(String(l.targetUrl))
+              )
+          )
+          .map((l) => ({
+            anchorText: String(l.anchorText || '').trim().slice(0, 140),
+            targetUrl: String(l.targetUrl).trim(),
+            reason: String(l.reason || '').trim().slice(0, 260),
+          }))
+          .filter((l) => l.anchorText && l.targetUrl)
+          .slice(0, 6);
+
+        const rawFaqs = Array.isArray(obj.faqs) ? obj.faqs : [];
+        const faqs = rawFaqs
+          .filter(
+            (f): f is { question: string; answer: string } =>
+              Boolean(
+                f &&
+                  typeof f === 'object' &&
+                  'question' in f &&
+                  'answer' in f &&
+                  f.question &&
+                  f.answer
+              )
+          )
+          .map((f) => ({
+            question: String(f.question).trim(),
+            answer: String(f.answer).trim(),
+          }))
+          .slice(0, 5);
+
+        return {
+          focusKeyword: String(obj.focusKeyword || effectiveKeyword).trim(),
+          optimizedTitle: title,
+          optimizedSeoTitle: seoTitle,
+          optimizedSeoDescription: seoDesc,
+          optimizedShortDescription: String(
+            obj.optimizedShortDescription ?? cleanShortDesc ?? ''
+          ).trim(),
+          optimizedDescription: bodyDesc,
+          headingSuggestions: Array.isArray(obj.headingSuggestions)
+            ? obj.headingSuggestions.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 8)
+            : [],
+          imageAltSuggestions: Array.isArray(obj.imageAltSuggestions)
+            ? obj.imageAltSuggestions.map((a) => String(a || '').trim()).filter(Boolean).slice(0, 8)
+            : [],
+          faqs,
+          internalLinksSuggested,
+          aiNotes: String(obj.aiNotes || '').trim(),
+        };
+      }),
+  });
+
+  const parsed = generationResult.parsed;
+  const faqSchemaObj =
+    parsed.faqs.length > 0
+      ? {
+          '@context': 'https://schema.org',
+          '@type': 'FAQPage',
+          mainEntity: parsed.faqs.map((f) => ({
+            '@type': 'Question',
+            name: f.question,
+            acceptedAnswer: {
+              '@type': 'Answer',
+              text: f.answer,
+            },
+          })),
+        }
+      : null;
+
+  if (deps.deadlineSignal?.aborted) {
+    throw new GeminiClassifiedError({
+      status: 504,
+      apiStatus: 'ENDPOINT_DEADLINE_EXCEEDED',
+      message: 'On-Page SEO optimization exceeded the overall request deadline (504). Please try again shortly.',
+      retryable: false,
+      canFallback: false,
+      isQuotaExhausted: false,
+      correlationId,
+    });
+  }
+
+  return {
+    focusKeyword: parsed.focusKeyword.slice(0, 200),
+    optimizedDraft: {
+      title: parsed.optimizedTitle.slice(0, 300),
+      seoTitle: parsed.optimizedSeoTitle.slice(0, 300),
+      seoDescription: parsed.optimizedSeoDescription.slice(0, 600),
+      shortDescription: parsed.optimizedShortDescription.slice(0, 5000),
+      description: parsed.optimizedDescription.slice(0, 20000),
+      headingSuggestions: parsed.headingSuggestions,
+      imageAltSuggestions: parsed.imageAltSuggestions,
+    },
+    internalLinksSuggested: parsed.internalLinksSuggested,
+    faqSchemaJson: faqSchemaObj ? JSON.stringify(faqSchemaObj, null, 2).slice(0, 12000) : '',
+    aiNotes: parsed.aiNotes.slice(0, 2000),
+    correlationId: generationResult.correlationId,
+    meta: {
+      modelUsed: generationResult.modelUsed,
+      step1Model: generationResult.modelUsed,
+      step2Model: generationResult.modelUsed,
+      fallbackUsed: generationResult.fallbackUsed,
+      correlationId: generationResult.correlationId,
+      durationMs: generationResult.durationMs,
+      crawlMs,
+      attemptsSummary: generationResult.attemptsSummary,
+    },
+  };
+}
+
+export interface CreateAppOptions {
+  optimizeEndpointDeadlineMs?: number;
+}
+
+export function createApp(appOptions: CreateAppOptions = {}) {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  const optimizeEndpointDeadlineMs = Math.max(
+    50,
+    appOptions.optimizeEndpointDeadlineMs ?? OPTIMIZE_ENDPOINT_DEADLINE_MS
+  );
   const aiLimiter = createRateLimiter(25, 60_000, 'ai');
+  const optimizeInFlight = new Set<string>();
   const diagnosticStatusLimiter = createRateLimiter(20, 60_000, 'diag_status');
   const diagnosticBurstLimiter = createRateLimiter(2, 60_000, 'diag_burst');
   const diagnosticHourlyLimiter = createRateLimiter(8, 60 * 60_000, 'diag_hourly');
@@ -1203,395 +1608,174 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
   // ---------------------------------------------------------------------------
   // 5. Phase 3: AI Optimization Center Draft Generator (Approval Required!)
   // ---------------------------------------------------------------------------
-  app.post('/api/ai/optimize', requireFirebaseAuth, aiLimiter, async (req, res) => {
-    let stage: 'core_metadata' | 'content_and_links' = 'core_metadata';
-    const allAttempts: Array<{
-      stage: string;
-      model: string;
-      status: number;
-      apiStatus: string;
-      attempts: number;
-    }> = [];
+  interface OptimizeRequestDeadlineState {
+    correlationId: string;
+    startedAt: number;
+    deadlineAt: number;
+    deadlineController: AbortController;
+    timedOut: boolean;
+    inFlightKey?: string;
+  }
 
-    try {
-      const {
-        entityType,
-        targetUrl,
-        targetKeyword = '',
-        currentTitle = '',
-        currentDescription = '',
-        currentShortDescription = '',
-        currentSeoTitle = '',
-        currentSeoDescription = '',
-        missingAltCount = 0,
-        siteInventory = [],
-      } = req.body as {
-        entityType?: string;
-        targetUrl?: string;
-        targetKeyword?: string;
-        currentTitle?: string;
-        currentDescription?: string;
-        currentShortDescription?: string;
-        currentSeoTitle?: string;
-        currentSeoDescription?: string;
-        missingAltCount?: number;
-        siteInventory?: Array<{ title: string; url: string }>;
-      };
+  const optimizeDeadlineMiddleware: express.RequestHandler = (_req, res, next) => {
+    const correlationId = crypto.randomUUID().slice(0, 8);
+    const startedAt = Date.now();
+    const deadlineAt = startedAt + optimizeEndpointDeadlineMs;
+    const deadlineController = new AbortController();
+    const state: OptimizeRequestDeadlineState = {
+      correlationId,
+      startedAt,
+      deadlineAt,
+      deadlineController,
+      timedOut: false,
+    };
+    res.locals.optimizeDeadline = state;
 
-      if (!targetUrl) {
-        res.status(400).json({ error: 'targetUrl is required.' });
+    const origStatus = res.status.bind(res);
+    const origJson = res.json.bind(res);
+    const origSend = res.send.bind(res);
+    res.status = ((code: number) => (res.headersSent ? res : origStatus(code))) as typeof res.status;
+    res.json = ((body?: unknown) => (res.headersSent ? res : origJson(body))) as typeof res.json;
+    res.send = ((body?: unknown) => (res.headersSent ? res : origSend(body))) as typeof res.send;
+
+    const deadlineTimer = setTimeout(() => {
+      state.timedOut = true;
+      deadlineController.abort(
+        new DOMException('Overall optimization endpoint deadline exceeded', 'TimeoutError')
+      );
+      if (state.inFlightKey) {
+        optimizeInFlight.delete(state.inFlightKey);
+        state.inFlightKey = undefined;
+      }
+      if (!res.headersSent && !res.writableEnded) {
+        console.warn(
+          '[OptimizeRoute]',
+          JSON.stringify({
+            correlationId,
+            endpoint: '/api/ai/optimize',
+            status: 504,
+            stage: 'endpoint_deadline',
+            totalDurationMs: Date.now() - startedAt,
+          })
+        );
+        origStatus(504);
+        origJson({
+          error:
+            'On-Page SEO optimization exceeded the overall request deadline (504). Existing saved drafts remain intact — please try again shortly.',
+          correlationId,
+          stage: 'endpoint_deadline',
+        });
+      }
+    }, optimizeEndpointDeadlineMs);
+
+    const cleanup = () => {
+      clearTimeout(deadlineTimer);
+      if (!res.writableEnded && !deadlineController.signal.aborted) {
+        deadlineController.abort(new DOMException('Client disconnected', 'AbortError'));
+      }
+      if (state.inFlightKey) {
+        optimizeInFlight.delete(state.inFlightKey);
+        state.inFlightKey = undefined;
+      }
+    };
+
+    res.once('finish', () => clearTimeout(deadlineTimer));
+    res.once('close', cleanup);
+    next();
+  };
+
+  app.post(
+    '/api/ai/optimize',
+    optimizeDeadlineMiddleware,
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req, res) => {
+      const state = res.locals.optimizeDeadline as OptimizeRequestDeadlineState;
+      if (state.timedOut || state.deadlineController.signal.aborted || res.headersSent) {
         return;
       }
 
-      const requestStartedAt = Date.now();
-      const TOTAL_EXECUTION_BUDGET_MS = 40_000;
-
-      const cleanTitle = stripHtmlToText(currentTitle, 220);
-      const cleanSeoTitle = stripHtmlToText(currentSeoTitle, 220);
-      const cleanSeoDescription = stripHtmlToText(currentSeoDescription, 400);
-      const cleanShortDesc = stripHtmlToText(currentShortDescription, 400);
-      const cleanDesc = stripHtmlToText(currentDescription, 1200);
-      const effectiveKeyword = stripHtmlToText(targetKeyword || cleanTitle, 160);
-
-      // Conditionally enrich context only when page metadata/body is sparse, with a 4.5s hard cap
-      let liveExcerpt = '';
-      let liveH1 = '';
-      let missingImgSample: string[] = [];
-      const needsLiveCrawl =
-        cleanDesc.length < 120 || (!cleanSeoTitle && !cleanSeoDescription);
-      if (needsLiveCrawl) {
-        try {
-          const raw = await Promise.race([
-            inspectPageRaw(targetUrl, 0),
-            new Promise<never>((_, reject) =>
-              setTimeout(() => reject(new Error('Live crawl timeout')), 4500)
-            ),
-          ]);
-          liveExcerpt = stripHtmlToText(raw.page.bodyExcerpt, 900);
-          liveH1 = stripHtmlToText(raw.page.h1, 180);
-          missingImgSample = (raw.page.imageAltsMissingSample || []).slice(0, 3);
-        } catch {
-          // Fallback cleanly to provided fields
-        }
+      const correlationId = state.correlationId;
+      const body = (req.body || {}) as Partial<OptimizeOnPageInput>;
+      if (!body.targetUrl || typeof body.targetUrl !== 'string' || !body.targetUrl.trim()) {
+        res.status(400).json({ error: 'targetUrl is required.', correlationId });
+        return;
       }
 
-      const bodyContext = cleanDesc || liveExcerpt || 'No body copy provided';
-      const inventoryList = (Array.isArray(siteInventory) ? siteInventory : [])
-        .filter((i) => i?.url && i?.title && i.url !== targetUrl)
-        .slice(0, 8);
-
-      const configuredModels = getConfiguredGeminiModels();
-
-      // Step 1: Core On-Page Metadata & Quick Suggestions (compact flat schema)
-      stage = 'core_metadata';
-      const step1 = await generateGeminiContentWithFallback({
-        operation: 'seo_optimize_core',
-        primaryModel: configuredModels.primaryModel,
-        fallbackModels: configuredModels.fallbackModels,
-        preferLowThinking: true,
-        perCallTimeoutMs: 18_000,
-        totalBudgetMs: 24_000,
-        maxPrimaryAttempts: 2,
-        maxFallbackAttempts: 1,
-        baseDelayMs: 400,
-        maxDelayMs: 2000,
-        maxRetryAfterWaitMs: 2500,
-        contents: `Optimize on-page SEO metadata for this ${entityType || 'page'}:
-URL: ${targetUrl}
-Focus Keyword: "${effectiveKeyword}"
-Current Title: "${cleanTitle || 'Not set'}"
-Current H1: "${liveH1 || 'Not set'}"
-Current SEO Meta Title: "${cleanSeoTitle || 'Not set'}"
-Current SEO Meta Description: "${cleanSeoDescription || 'Not set'}"
-Short Summary: "${cleanShortDesc || 'None'}"
-Page Excerpt: "${bodyContext.slice(0, 900)}"
-Missing Image Alts: ${Number(missingAltCount) || 0}${missingImgSample.length ? ` (${missingImgSample.join(', ')})` : ''}
-
-Rules:
-- optimizedSeoTitle: 50-60 characters, compelling CTR, include focus keyword.
-- optimizedSeoDescription: 135-155 characters with clear benefit and CTA.
-- headingSuggestions: 3-5 concise H2/H3 recommendations.
-- imageAltSuggestions: up to 3 descriptive alt texts (or [] if 0 missing).
-- aiNotes: 1-2 sentences summarizing the key SEO improvements.`,
-        config: {
-          systemInstruction:
-            'You are an on-page SEO specialist. Return strictly valid JSON matching the schema. Be concise.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              focusKeyword: { type: Type.STRING },
-              optimizedTitle: { type: Type.STRING },
-              optimizedSeoTitle: { type: Type.STRING },
-              optimizedSeoDescription: { type: Type.STRING },
-              optimizedShortDescription: { type: Type.STRING },
-              headingSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              imageAltSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              aiNotes: { type: Type.STRING },
-            },
-            required: [
-              'focusKeyword',
-              'optimizedTitle',
-              'optimizedSeoTitle',
-              'optimizedSeoDescription',
-              'optimizedShortDescription',
-              'headingSuggestions',
-              'imageAltSuggestions',
-              'aiNotes',
-            ],
-          },
-        },
-      });
-
-      allAttempts.push({
-        stage: 'core_metadata',
-        model: step1.modelUsed,
-        status: 200,
-        apiStatus: 'OK',
-        attempts: step1.retryCount + 1,
-      });
-
-      const coreParsed = parseAndValidateGeminiJson<{
-        focusKeyword: string;
-        optimizedTitle: string;
-        optimizedSeoTitle: string;
-        optimizedSeoDescription: string;
-        optimizedShortDescription: string;
-        headingSuggestions: string[];
-        imageAltSuggestions: string[];
-        aiNotes: string;
-      }>(step1.response.text, (obj) => {
-        const title = String(obj.optimizedTitle || cleanTitle || '').trim();
-        const seoTitle = String(obj.optimizedSeoTitle || '').trim();
-        const seoDesc = String(obj.optimizedSeoDescription || '').trim();
-        if (!title || !seoTitle || !seoDesc) {
-          throw new GeminiClassifiedError({
-            status: 502,
-            apiStatus: 'INVALID_RESPONSE',
-            message: 'Gemini AI returned incomplete core SEO metadata.',
-            retryable: true,
-            canFallback: true,
-            isQuotaExhausted: false,
-          });
-        }
-        return {
-          focusKeyword: String(obj.focusKeyword || effectiveKeyword).trim(),
-          optimizedTitle: title,
-          optimizedSeoTitle: seoTitle,
-          optimizedSeoDescription: seoDesc,
-          optimizedShortDescription: String(obj.optimizedShortDescription || cleanShortDesc || '').trim(),
-          headingSuggestions: Array.isArray(obj.headingSuggestions)
-            ? obj.headingSuggestions.map((h) => String(h || '').trim()).filter(Boolean).slice(0, 8)
-            : [],
-          imageAltSuggestions: Array.isArray(obj.imageAltSuggestions)
-            ? obj.imageAltSuggestions.map((a) => String(a || '').trim()).filter(Boolean).slice(0, 8)
-            : [],
-          aiNotes: String(obj.aiNotes || '').trim(),
-        };
-      });
-
-      // Step 2: Concise Body Copy, FAQs & Grounded Internal Links (reuses working Step 1 model first)
-      stage = 'content_and_links';
-      const step2Primary = step1.modelUsed;
-      const step2Fallbacks = [
-        configuredModels.primaryModel,
-        ...configuredModels.fallbackModels,
-      ].filter((m, idx, arr) => m && m !== step2Primary && arr.indexOf(m) === idx);
-
-      const elapsedMs = Date.now() - requestStartedAt;
-      const step2BudgetMs = Math.max(12_000, TOTAL_EXECUTION_BUDGET_MS - elapsedMs);
-
-      const contentProperties: Record<string, { type: Type; items?: Record<string, unknown> }> = {
-        optimizedDescription: { type: Type.STRING },
-        faqs: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              question: { type: Type.STRING },
-              answer: { type: Type.STRING },
-            },
-            required: ['question', 'answer'],
-          },
-        },
-      };
-      const contentRequired = ['optimizedDescription', 'faqs'];
-
-      if (inventoryList.length > 0) {
-        contentProperties.internalLinksSuggested = {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              anchorText: { type: Type.STRING },
-              targetUrl: { type: Type.STRING },
-              reason: { type: Type.STRING },
-            },
-            required: ['anchorText', 'targetUrl', 'reason'],
-          },
-        };
-        contentRequired.push('internalLinksSuggested');
+      const auth = req.firebaseAuth!;
+      const inFlightKey = `${auth.uid}:${body.targetUrl.trim().toLowerCase().slice(0, 300)}`;
+      if (optimizeInFlight.has(inFlightKey)) {
+        res.status(429).json({
+          error:
+            'An On-Page SEO optimization for this page is already in progress. Please wait for it to finish.',
+          code: 'OPTIMIZE_IN_PROGRESS',
+          correlationId,
+        });
+        return;
       }
 
-      const step2 = await generateGeminiContentWithFallback({
-        operation: 'seo_optimize_content',
-        primaryModel: step2Primary,
-        fallbackModels: step2Fallbacks,
-        preferLowThinking: true,
-        perCallTimeoutMs: Math.min(18_000, step2BudgetMs),
-        totalBudgetMs: step2BudgetMs,
-        maxPrimaryAttempts: 2,
-        maxFallbackAttempts: 1,
-        baseDelayMs: 400,
-        maxDelayMs: 2000,
-        maxRetryAfterWaitMs: 2500,
-        contents: `Generate optimized page copy and FAQs for this ${entityType || 'page'}:
-URL: ${targetUrl}
-Focus Keyword: "${coreParsed.focusKeyword}"
-Optimized Title: "${coreParsed.optimizedTitle}"
-Target Headings: ${coreParsed.headingSuggestions.slice(0, 4).join(' | ') || 'Logical H2 subheadings'}
-Current Page Excerpt: "${bodyContext.slice(0, 900)}"
-${
-  inventoryList.length > 0
-    ? `\nAvailable Internal Pages (suggest up to 3 links using ONLY these exact URLs):\n${inventoryList
-        .map((item) => `- ${stripHtmlToText(item.title, 80)}: ${item.url}`)
-        .join('\n')}`
-    : ''
-}
-
-Rules:
-- optimizedDescription: clean semantic HTML (<p>, <h2>, <ul>, <li>) up to 1,500 chars with natural keyword usage.
-- faqs: 2-3 concise high-intent Q&A items.`,
-        config: {
-          systemInstruction:
-            'You are an on-page SEO copywriter. Return strictly valid JSON. Never invent internal URLs outside the provided list.',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: contentProperties,
-            required: contentRequired,
+      optimizeInFlight.add(inFlightKey);
+      state.inFlightKey = inFlightKey;
+      try {
+        const result = await runOnPageSeoOptimization(
+          {
+            ...body,
+            targetUrl: body.targetUrl.trim(),
           },
-        },
-      });
-
-      allAttempts.push({
-        stage: 'content_and_links',
-        model: step2.modelUsed,
-        status: 200,
-        apiStatus: 'OK',
-        attempts: step2.retryCount + 1,
-      });
-
-      const contentParsed = parseAndValidateGeminiJson<{
-        optimizedDescription: string;
-        faqs: Array<{ question: string; answer: string }>;
-        internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
-      }>(step2.response.text, (obj) => {
-        const desc = String(obj.optimizedDescription || '').trim();
-        if (!desc) {
-          throw new GeminiClassifiedError({
-            status: 502,
-            apiStatus: 'INVALID_RESPONSE',
-            message: 'Gemini AI returned an empty page description.',
-            retryable: true,
-            canFallback: true,
-            isQuotaExhausted: false,
-          });
+          {
+            correlationId,
+            deadlineAt: state.deadlineAt,
+            deadlineSignal: state.deadlineController.signal,
+            totalEndpointBudgetMs: optimizeEndpointDeadlineMs,
+          }
+        );
+        if (state.timedOut || state.deadlineController.signal.aborted || res.headersSent) {
+          return;
         }
-        const allowedUrls = new Set(inventoryList.map((i) => i.url));
-        const rawLinks = Array.isArray(obj.internalLinksSuggested)
-          ? obj.internalLinksSuggested
-          : [];
-        const links = rawLinks
-          .filter(
-            (l): l is { anchorText: string; targetUrl: string; reason: string } =>
-              Boolean(l && typeof l === 'object' && l.targetUrl && allowedUrls.has(String(l.targetUrl)))
-          )
-          .map((l) => ({
-            anchorText: String(l.anchorText || '').trim().slice(0, 140),
-            targetUrl: String(l.targetUrl).trim(),
-            reason: String(l.reason || '').trim().slice(0, 260),
-          }))
-          .filter((l) => l.anchorText && l.targetUrl)
-          .slice(0, 6);
-
-        const rawFaqs = Array.isArray(obj.faqs) ? obj.faqs : [];
-        const faqs = rawFaqs
-          .filter(
-            (f): f is { question: string; answer: string } =>
-              Boolean(f && typeof f === 'object' && f.question && f.answer)
-          )
-          .map((f) => ({
-            question: String(f.question).trim(),
-            answer: String(f.answer).trim(),
-          }))
-          .slice(0, 5);
-
-        return {
-          optimizedDescription: desc,
-          faqs,
-          internalLinksSuggested: links,
-        };
-      });
-
-      const faqSchemaObj =
-        contentParsed.faqs.length > 0
-          ? {
-              '@context': 'https://schema.org',
-              '@type': 'FAQPage',
-              mainEntity: contentParsed.faqs.map((f) => ({
-                '@type': 'Question',
-                name: f.question,
-                acceptedAnswer: {
-                  '@type': 'Answer',
-                  text: f.answer,
-                },
-              })),
-            }
-          : null;
-
-      res.json({
-        focusKeyword: coreParsed.focusKeyword.slice(0, 200),
-        optimizedDraft: {
-          title: coreParsed.optimizedTitle.slice(0, 300),
-          seoTitle: coreParsed.optimizedSeoTitle.slice(0, 300),
-          seoDescription: coreParsed.optimizedSeoDescription.slice(0, 600),
-          shortDescription: coreParsed.optimizedShortDescription.slice(0, 5000),
-          description: contentParsed.optimizedDescription.slice(0, 20000),
-          headingSuggestions: coreParsed.headingSuggestions,
-          imageAltSuggestions: coreParsed.imageAltSuggestions,
-        },
-        internalLinksSuggested: contentParsed.internalLinksSuggested,
-        faqSchemaJson: faqSchemaObj ? JSON.stringify(faqSchemaObj, null, 2).slice(0, 12000) : '',
-        aiNotes: coreParsed.aiNotes.slice(0, 2000),
-        meta: {
-          modelUsed: step2.modelUsed,
-          step1Model: step1.modelUsed,
-          step2Model: step2.modelUsed,
-        },
-      });
-    } catch (err) {
-      const { status, message, retryAfterSeconds, attemptsSummary } = extractGeminiError(err);
-      if (retryAfterSeconds) {
-        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.json(result);
+      } catch (err) {
+        if (state.timedOut || res.headersSent) {
+          return;
+        }
+        const isEndpointDeadline =
+          state.deadlineController.signal.aborted ||
+          (err instanceof GeminiClassifiedError && err.apiStatus === 'ENDPOINT_DEADLINE_EXCEEDED');
+        const routeStage = isEndpointDeadline ? 'endpoint_deadline' : 'optimize';
+        const {
+          status,
+          message,
+          retryAfterSeconds,
+          correlationId: errCorrelationId,
+          attemptsSummary,
+        } = extractGeminiError(err);
+        if (retryAfterSeconds) {
+          res.setHeader('Retry-After', String(retryAfterSeconds));
+        }
+        console.warn(
+          '[OptimizeRoute]',
+          JSON.stringify({
+            correlationId: errCorrelationId || correlationId,
+            endpoint: '/api/ai/optimize',
+            status,
+            stage: routeStage,
+            totalDurationMs: Date.now() - state.startedAt,
+            attemptsSummary: attemptsSummary ?? [],
+          })
+        );
+        res.status(status).json({
+          error: message,
+          correlationId: errCorrelationId || correlationId,
+          stage: routeStage,
+          ...(attemptsSummary ? { modelAttempts: attemptsSummary } : {}),
+        });
+      } finally {
+        optimizeInFlight.delete(inFlightKey);
+        if (state.inFlightKey === inFlightKey) {
+          state.inFlightKey = undefined;
+        }
       }
-      const combinedAttempts = [
-        ...allAttempts.map((a) => ({
-          model: a.model,
-          status: a.status,
-          apiStatus: a.apiStatus,
-          attempts: a.attempts,
-          detail: a.stage,
-        })),
-        ...(attemptsSummary || []).map((a) => ({ ...a, detail: a.detail || stage })),
-      ];
-      res.status(status).json({
-        error: message,
-        stage,
-        ...(combinedAttempts.length > 0 ? { modelAttempts: combinedAttempts } : {}),
-      });
     }
-  });
+  );
 
   // ---------------------------------------------------------------------------
   // 7. Phase 4: WordPress & WooCommerce Secure REST Integration
