@@ -78,7 +78,9 @@ export function DashboardView({
     const latestAudit = audits[0] || null;
     const latestGsc = gscs[0] || null;
     const latestGa4 = ga4s[0] || null;
-    const latestTech = techs[0] || null;
+    const latestMobileTech = techs.find((t) => t.strategy === 'mobile') || null;
+    const latestDesktopTech = techs.find((t) => t.strategy === 'desktop') || null;
+    const latestTech = latestMobileTech || latestDesktopTech || techs[0] || null;
 
     const scoredSites = scopedSites.filter((w) => w.seoScore > 0);
     const avgSiteScore =
@@ -112,6 +114,8 @@ export function DashboardView({
       latestGsc,
       latestGa4,
       latestTech,
+      latestMobileTech,
+      latestDesktopTech,
       healthScore,
       totalKeywords: kws.length,
       rankedCount: rankedKws.length,
@@ -476,8 +480,16 @@ export function DashboardView({
                           />
                           {seoSummary.latestTech && (
                             <div className="text-xs text-slate-500 dark:text-slate-400">
-                              PageSpeed {seoSummary.latestTech.performanceScore}/100 · LCP{' '}
-                              {(seoSummary.latestTech.lcpMs / 1000).toFixed(2)}s
+                              PageSpeed ({seoSummary.latestTech.strategy === 'mobile' ? 'Mobile' : 'Desktop'}){' '}
+                              {seoSummary.latestTech.performanceScore}/100 ·{' '}
+                              {seoSummary.latestTech.lcpMs > 0
+                                ? `LCP ${(seoSummary.latestTech.lcpMs / 1000).toFixed(2)}s`
+                                : 'LCP N/A'}
+                              {seoSummary.latestMobileTech && seoSummary.latestDesktopTech && (
+                                <span className="ml-1.5 text-[11px] text-slate-400">
+                                  (Desktop {seoSummary.latestDesktopTech.performanceScore}/100)
+                                </span>
+                              )}
                             </div>
                           )}
                           {seoSummary.appliedOptsCount + seoSummary.pendingOptsCount > 0 && (
@@ -492,9 +504,15 @@ export function DashboardView({
 
                     {seoSummary.healthScore === 0 && seoSummary.latestTech && (
                       <div className="mt-4 rounded-lg bg-slate-50 p-3 text-xs text-slate-700 dark:bg-slate-800/50 dark:text-slate-300">
-                        PageSpeed ({seoSummary.latestTech.strategy}):{' '}
-                        <strong>{seoSummary.latestTech.performanceScore}/100</strong> · LCP{' '}
-                        {(seoSummary.latestTech.lcpMs / 1000).toFixed(2)}s · CLS {seoSummary.latestTech.cls.toFixed(3)}
+                        PageSpeed ({seoSummary.latestTech.strategy === 'mobile' ? 'Mobile' : 'Desktop'}):{' '}
+                        <strong>{seoSummary.latestTech.performanceScore}/100</strong> ·{' '}
+                        {seoSummary.latestTech.lcpMs > 0
+                          ? `LCP ${(seoSummary.latestTech.lcpMs / 1000).toFixed(2)}s`
+                          : 'LCP N/A'}{' '}
+                        ·{' '}
+                        {seoSummary.latestTech.lcpMs > 0 || seoSummary.latestTech.fcpMs > 0 || seoSummary.latestTech.cls > 0
+                          ? `CLS ${seoSummary.latestTech.cls.toFixed(3)}`
+                          : 'CLS N/A'}
                       </div>
                     )}
                   </div>

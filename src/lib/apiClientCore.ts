@@ -23,6 +23,7 @@ export async function performAuthorizedFetch<T = unknown>(
   let timerId: ReturnType<typeof setTimeout> | undefined;
   let didTimeout = false;
   let effectiveSignal: AbortSignal | undefined = callerSignal ?? undefined;
+  let onCallerAbort: (() => void) | undefined;
 
   if (typeof timeoutMs === 'number' && timeoutMs > 0) {
     controller = new AbortController();
@@ -31,22 +32,53 @@ export async function performAuthorizedFetch<T = unknown>(
       if (callerSignal.aborted) {
         controller.abort(callerSignal.reason);
       } else {
-        callerSignal.addEventListener(
-          'abort',
-          () => controller?.abort(callerSignal.reason),
-          { once: true }
-        );
+        onCallerAbort = () => controller?.abort(callerSignal.reason);
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
       }
     }
     timerId = globalThis.setTimeout(() => {
       didTimeout = true;
-      controller?.abort();
+      controller?.abort(new DOMException('Client request timeout', 'TimeoutError'));
     }, timeoutMs);
   }
 
+  const raceWithAbort = <U>(promise: Promise<U>): Promise<U> => {
+    if (!effectiveSignal) return promise;
+    if (effectiveSignal.aborted) {
+      return Promise.reject(
+        effectiveSignal.reason instanceof Error
+          ? effectiveSignal.reason
+          : new DOMException('Request aborted', 'AbortError')
+      );
+    }
+    return new Promise<U>((resolve, reject) => {
+      const sig = effectiveSignal!;
+      const onAbort = () => {
+        reject(
+          sig.reason instanceof Error
+            ? sig.reason
+            : new DOMException('Request aborted', 'AbortError')
+        );
+      };
+      sig.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (val) => {
+          sig.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          sig.removeEventListener('abort', onAbort);
+          reject(err);
+        }
+      );
+    });
+  };
+
   let res: Response;
+  let text = '';
   try {
-    res = await fetchFn(url, { ...fetchOpts, signal: effectiveSignal });
+    res = await raceWithAbort(fetchFn(url, { ...fetchOpts, signal: effectiveSignal }));
+    text = await raceWithAbort(res.text());
   } catch (err) {
     if (didTimeout && timeoutMs) {
       throw new ApiRequestError(
@@ -59,9 +91,10 @@ export async function performAuthorizedFetch<T = unknown>(
     if (timerId !== undefined) {
       globalThis.clearTimeout(timerId);
     }
+    if (callerSignal && onCallerAbort) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
   }
-
-  const text = await res.text();
   let json: Record<string, unknown> = {};
   try {
     json = text ? JSON.parse(text) : {};

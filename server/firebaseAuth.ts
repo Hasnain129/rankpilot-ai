@@ -303,19 +303,30 @@ function getFirestoreBase() {
   };
 }
 
+export class FirestoreRestError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'FirestoreRestError';
+    this.status = status;
+  }
+}
+
 export async function fsGetDoc<T = Record<string, unknown>>(
   idToken: string,
   collectionPath: string,
-  docId: string
+  docId: string,
+  signal?: AbortSignal
 ): Promise<(T & { id: string }) | null> {
   const { rootUrl } = getFirestoreBase();
   const res = await fetch(`${rootUrl}/${collectionPath}/${encodeURIComponent(docId)}`, {
     headers: { Authorization: `Bearer ${idToken}` },
+    signal,
   });
   if (res.status === 404) return null;
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Firestore read failed (${res.status}): ${text.slice(0, 300)}`);
+    throw new FirestoreRestError(`Firestore read failed (${res.status}): ${text.slice(0, 300)}`, res.status);
   }
   const raw = (await res.json()) as { name: string; fields?: Record<string, FsValue> };
   return decodeFsDocument<T>(raw);
@@ -427,7 +438,8 @@ export async function fsQueryByOwner<T = Record<string, unknown>>(
   idToken: string,
   collectionPath: string,
   ownerUid: string,
-  limit = 100
+  limit = 100,
+  signal?: AbortSignal
 ): Promise<Array<T & { id: string }>> {
   const { rootUrl } = getFirestoreBase();
   const res = await fetch(`${rootUrl}:runQuery`, {
@@ -436,6 +448,7 @@ export async function fsQueryByOwner<T = Record<string, unknown>>(
       'Content-Type': 'application/json',
       Authorization: `Bearer ${idToken}`,
     },
+    signal,
     body: JSON.stringify({
       structuredQuery: {
         from: [{ collectionId: collectionPath }],
@@ -452,7 +465,7 @@ export async function fsQueryByOwner<T = Record<string, unknown>>(
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Firestore query failed (${res.status}): ${text.slice(0, 300)}`);
+    throw new FirestoreRestError(`Firestore query failed (${res.status}): ${text.slice(0, 300)}`, res.status);
   }
   const rows = (await res.json()) as Array<{
     document?: { name: string; fields?: Record<string, FsValue> };
@@ -462,6 +475,92 @@ export async function fsQueryByOwner<T = Record<string, unknown>>(
       Boolean(row.document)
     )
     .map((row) => decodeFsDocument<T>(row.document));
+}
+
+/**
+ * Paginated owner-scoped query using only the automatic single-field index
+ * (`ownerId ASC, __name__ ASC`) so no composite Firestore index is required,
+ * while retrieving beyond the legacy 100-document cap.
+ */
+export async function fsQueryByOwnerPaginated<T = Record<string, unknown>>(
+  idToken: string,
+  collectionPath: string,
+  ownerUid: string,
+  options?: { pageSize?: number; maxPages?: number; signal?: AbortSignal }
+): Promise<Array<T & { id: string }>> {
+  const { rootUrl } = getFirestoreBase();
+  const pageSize = Math.max(1, Math.min(500, options?.pageSize ?? 200));
+  const maxPages = Math.max(1, Math.min(20, options?.maxPages ?? 10));
+  const results: Array<T & { id: string }> = [];
+  const seenNames = new Set<string>();
+  let cursorDocName: string | null = null;
+
+  for (let page = 0; page < maxPages; page++) {
+    if (options?.signal?.aborted) {
+      throw options.signal.reason || new DOMException('Aborted', 'AbortError');
+    }
+    const structuredQuery: Record<string, unknown> = {
+      from: [{ collectionId: collectionPath }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'ownerId' },
+          op: 'EQUAL',
+          value: { stringValue: ownerUid },
+        },
+      },
+      orderBy: [{ field: { fieldPath: '__name__' }, direction: 'ASCENDING' }],
+      limit: pageSize,
+    };
+    if (cursorDocName) {
+      structuredQuery.startAt = {
+        values: [{ referenceValue: cursorDocName }],
+        before: false,
+      };
+    }
+
+    const res = await fetch(`${rootUrl}:runQuery`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      signal: options?.signal,
+      body: JSON.stringify({ structuredQuery }),
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new FirestoreRestError(`Firestore query failed (${res.status}): ${text.slice(0, 300)}`, res.status);
+    }
+
+    const rows = (await res.json()) as Array<{
+      document?: { name: string; fields?: Record<string, FsValue> };
+    }>;
+    const docs = rows
+      .filter((row): row is { document: { name: string; fields?: Record<string, FsValue> } } =>
+        Boolean(row.document)
+      )
+      .map((row) => row.document);
+
+    let addedThisPage = 0;
+    for (const doc of docs) {
+      if (!seenNames.has(doc.name)) {
+        seenNames.add(doc.name);
+        results.push(decodeFsDocument<T>(doc));
+        addedThisPage++;
+      }
+    }
+
+    if (docs.length < pageSize || addedThisPage === 0) {
+      break;
+    }
+    const lastDocName = docs[docs.length - 1]?.name;
+    if (!lastDocName || lastDocName === cursorDocName) {
+      break;
+    }
+    cursorDocName = lastDocName;
+  }
+
+  return results;
 }
 
 export async function fsWriteSyncLog(

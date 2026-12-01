@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,16 +10,27 @@ import {
   RefreshCw,
   ShieldAlert,
   Smartphone,
+  Users,
+  X,
 } from 'lucide-react';
 import { ScoreRing } from '../components/charts/AnalyticsCharts';
-import { EmptyState, StatusText } from '../components/ui/DataState';
+import { StatusText, EmptyState } from '../components/ui/DataState';
 import { useToast } from '../context/ToastContext';
 import { getTimestampMs } from '../lib/analytics';
 import { ApiRequestError, apiFetch } from '../lib/apiClient';
-import { SiteCrawl, TechnicalSnapshot, Website } from '../types';
+import {
+  SiteCrawl,
+  TechnicalFieldMetrics,
+  TechnicalMetricAvailability,
+  TechnicalSnapshot,
+  Website,
+} from '../types';
 
 const PSI_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const FORCE_REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
+const FRONTEND_PAGESPEED_TIMEOUT_MS = 120_000;
 const QUOTA_STORAGE_KEY = 'rp_psi_quota_block_v1';
+const LIVE_META_STORAGE_KEY = 'rp_psi_live_meta_v1';
 
 interface QuotaBlockInfo {
   message: string;
@@ -28,21 +39,37 @@ interface QuotaBlockInfo {
   retryAfter?: string;
 }
 
-interface LastLiveMeta {
+interface RateLimitCooldownInfo {
+  message: string;
+  untilMs: number;
+  code: string;
+}
+
+type CacheSourceKind = 'live' | 'server_memory' | 'firestore' | 'client_cache';
+
+interface SnapshotLiveMeta {
   id: string;
-  cached: boolean;
+  cacheSource: CacheSourceKind;
+  measuredAt: string;
+  retrievedAt?: string;
   durationMs?: number;
   upstreamStatus?: number;
   attempts?: number;
+  forceRefreshed?: boolean;
+  crawlChecksIncomplete?: boolean;
+  metricAvailability?: TechnicalMetricAvailability;
+  fieldMetrics?: TechnicalFieldMetrics;
 }
 
 interface AuditErrorDetail {
   message: string;
   status?: number;
+  code?: string;
   durationMs?: number;
   timeoutMs?: number;
   strategy: 'mobile' | 'desktop';
   url: string;
+  correlationId?: string;
 }
 
 interface TechnicalFinding {
@@ -54,12 +81,49 @@ interface TechnicalFinding {
   recommendation: string;
 }
 
-function normalizePublicUrl(raw: string): string {
+interface PageSpeedAnalyzeResponse {
+  id: string;
+  ownerId?: string;
+  websiteId: string;
+  url: string;
+  strategy: 'mobile' | 'desktop';
+  performanceScore: number;
+  seoScore: number;
+  accessibilityScore: number;
+  bestPracticesScore: number;
+  lcpMs: number;
+  cls: number;
+  inpMs: number;
+  fcpMs: number;
+  ttfbMs: number;
+  robotsStatus?: string;
+  sitemapStatus?: string;
+  opportunities?: Array<{ title: string; savings: string; description: string }>;
+  createdAt?: string;
+  cached?: boolean;
+  cacheSource?: CacheSourceKind;
+  cachedAt?: string;
+  measuredAt?: string;
+  retrievedAt?: string;
+  cacheExpiresAt?: string;
+  durationMs?: number;
+  upstreamStatus?: number;
+  attempts?: number;
+  crawlChecksIncomplete?: boolean;
+  metricAvailability?: TechnicalMetricAvailability;
+  fieldMetrics?: TechnicalFieldMetrics;
+  forceRefreshed?: boolean;
+}
+
+export function normalizePublicUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   try {
     const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
     parsed.hash = '';
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    }
     return parsed.toString().slice(0, 500);
   } catch {
     return trimmed;
@@ -82,6 +146,8 @@ function formatAgeLabel(ageMs: number): string {
 
 function formatRemainingWindow(remainingMs: number): string {
   if (remainingMs <= 0) return 'Expired';
+  const totalSec = Math.ceil(remainingMs / 1000);
+  if (totalSec < 60) return `${totalSec}s remaining`;
   const mins = Math.max(1, Math.round(remainingMs / 60_000));
   if (mins < 60) return `${mins}m remaining`;
   const hrs = Math.floor(mins / 60);
@@ -94,6 +160,26 @@ function isQuotaBlockActive(block: QuotaBlockInfo | null): boolean {
   if (!block.retryAfter) return true;
   const untilMs = Date.parse(block.retryAfter);
   return Number.isFinite(untilMs) ? untilMs > Date.now() : true;
+}
+
+function loadLiveMetaMap(): Record<string, SnapshotLiveMeta> {
+  try {
+    const raw = sessionStorage.getItem(LIVE_META_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, SnapshotLiveMeta>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistLiveMetaMap(map: Record<string, SnapshotLiveMeta>) {
+  try {
+    const entries = Object.entries(map).slice(-30);
+    sessionStorage.setItem(LIVE_META_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function scoreTone(score: number): { label: string; tone: 'success' | 'warning' | 'danger' } {
@@ -111,6 +197,21 @@ function vitalTone(
   if (metric === 'inp') return val <= 200 ? 'success' : val <= 500 ? 'warning' : 'danger';
   if (metric === 'fcp') return val <= 1800 ? 'success' : val <= 3000 ? 'warning' : 'danger';
   return val <= 800 ? 'success' : val <= 1800 ? 'warning' : 'danger';
+}
+
+export function resolveSnapshotMetricAvailability(
+  snap: TechnicalSnapshot,
+  meta?: SnapshotLiveMeta
+): TechnicalMetricAvailability {
+  if (meta?.metricAvailability) return meta.metricAvailability;
+  // Without explicit live or session provenance, 0 cannot be verified as measured vs fallback-persisted zero
+  return {
+    lcp: snap.lcpMs > 0 ? 'lab' : 'unavailable',
+    cls: typeof snap.cls === 'number' && Number.isFinite(snap.cls) && snap.cls > 0 ? 'lab' : 'unavailable',
+    inp: snap.inpMs > 0 ? 'field_crux' : 'unavailable',
+    fcp: snap.fcpMs > 0 ? 'lab' : 'unavailable',
+    ttfb: snap.ttfbMs > 0 ? 'lab' : 'unavailable',
+  };
 }
 
 interface TechnicalMonitorViewProps {
@@ -144,10 +245,17 @@ export function TechnicalMonitorView({
   const [pendingCheck, setPendingCheck] = useState<{
     url: string;
     strategy: 'mobile' | 'desktop';
+    forceRefresh: boolean;
   } | null>(null);
   const [errorDetail, setErrorDetail] = useState<AuditErrorDetail | null>(null);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
-  const [lastLiveMeta, setLastLiveMeta] = useState<LastLiveMeta | null>(null);
+  const [optimisticSnaps, setOptimisticSnaps] = useState<Record<string, TechnicalSnapshot>>({});
+  const [liveMetaById, setLiveMetaById] = useState<Record<string, SnapshotLiveMeta>>(() =>
+    loadLiveMetaMap()
+  );
+  const [rateLimitCooldown, setRateLimitCooldown] = useState<RateLimitCooldownInfo | null>(null);
+  const [forceCooldownByKey, setForceCooldownByKey] = useState<Record<string, number>>({});
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
   const [quotaBlock, setQuotaBlock] = useState<QuotaBlockInfo | null>(() => {
     try {
       const raw = sessionStorage.getItem(QUOTA_STORAGE_KEY);
@@ -160,10 +268,76 @@ export function TechnicalMonitorView({
   });
   const [activeSnapId, setActiveSnapId] = useState('');
 
+  // Refs for stale async protection, unmount cancellation, and preserving custom URL edits
+  const requestSeqRef = useRef(0);
+  const inFlightControllerRef = useRef<AbortController | null>(null);
+  const lastTrackedSiteIdRef = useRef<string | null>(activeSite?.id ?? null);
+  const lastInitialUrlRef = useRef<string | undefined>(initialUrl);
+  const activeContextRef = useRef({
+    websiteId: activeSite?.id || '',
+    strategy,
+    normalizedUrl: normalizePublicUrl(targetUrl),
+  });
+  activeContextRef.current = {
+    websiteId: activeSite?.id || '',
+    strategy,
+    normalizedUrl: normalizePublicUrl(targetUrl),
+  };
+
+  // Preserve custom user-edited targetUrl across background `websites` refetches;
+  // only reset when switching to a different website or receiving a new `initialUrl`.
   useEffect(() => {
-    if (initialUrl) setTargetUrl(initialUrl);
-    else if (activeSite?.url) setTargetUrl(activeSite.url);
-  }, [initialUrl, activeSite]);
+    if (initialUrl && initialUrl !== lastInitialUrlRef.current) {
+      lastInitialUrlRef.current = initialUrl;
+      requestSeqRef.current++;
+      setTargetUrl(initialUrl);
+      setActiveSnapId('');
+      setErrorDetail(null);
+      setCacheNotice(null);
+      return;
+    }
+    const nextSiteId = activeSite?.id ?? null;
+    if (nextSiteId !== lastTrackedSiteIdRef.current) {
+      lastTrackedSiteIdRef.current = nextSiteId;
+      requestSeqRef.current++;
+      inFlightControllerRef.current?.abort();
+      inFlightControllerRef.current = null;
+      setRunning(false);
+      setPendingCheck(null);
+      setTargetUrl(initialUrl || activeSite?.url || '');
+      setActiveSnapId('');
+      setErrorDetail(null);
+      setCacheNotice(null);
+    }
+  }, [initialUrl, activeSite?.id, activeSite?.url]);
+
+  // Abort any in-flight request safely on unmount
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current++;
+      inFlightControllerRef.current?.abort();
+      inFlightControllerRef.current = null;
+    };
+  }, []);
+
+  // Reconcile optimistic snapshots once Firestore onSnapshot delivers the persisted doc
+  useEffect(() => {
+    const persistedIds = new Set(technicalSnapshots.map((s) => s.id));
+    setOptimisticSnaps((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, TechnicalSnapshot> = {};
+      for (const k of keys) {
+        if (persistedIds.has(k)) {
+          changed = true;
+        } else {
+          next[k] = prev[k];
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [technicalSnapshots]);
 
   useEffect(() => {
     if (!running) {
@@ -220,15 +394,25 @@ export function TechnicalMonitorView({
 
   const scopedSnaps = useMemo(() => {
     if (!activeSite) return [];
-    return technicalSnapshots
-      .filter((s) => s.websiteId === activeSite.id)
-      .slice()
-      .sort((a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt));
-  }, [technicalSnapshots, activeSite]);
+    const byId = new Map<string, TechnicalSnapshot>();
+    for (const s of technicalSnapshots) {
+      if (s.websiteId === activeSite.id) {
+        byId.set(s.id, s);
+      }
+    }
+    for (const s of Object.values(optimisticSnaps)) {
+      if (s.websiteId === activeSite.id && !byId.has(s.id)) {
+        byId.set(s.id, s);
+      }
+    }
+    return Array.from(byId.values()).sort(
+      (a, b) => getTimestampMs(b.createdAt) - getTimestampMs(a.createdAt)
+    );
+  }, [technicalSnapshots, optimisticSnaps, activeSite]);
 
   const normalizedFormUrl = useMemo(() => normalizePublicUrl(targetUrl), [targetUrl]);
 
-  // Strict URL + Strategy isolation: never silently show Desktop scores when Mobile is selected (or vice versa)
+  // Strict URL + Strategy isolation: never display Desktop scores under Mobile or vice versa
   const matchingSnapsForDevice = useMemo(() => {
     return scopedSnaps.filter((snap) => {
       if (snap.strategy !== strategy) return false;
@@ -244,6 +428,8 @@ export function TechnicalMonitorView({
     }
     return matchingSnapsForDevice[0] || null;
   }, [matchingSnapsForDevice, activeSnapId]);
+
+  const activeSnapMeta = activeSnap ? liveMetaById[activeSnap.id] : undefined;
 
   const otherStrategy: 'mobile' | 'desktop' = strategy === 'mobile' ? 'desktop' : 'mobile';
   const otherStrategySnap = useMemo(() => {
@@ -287,8 +473,12 @@ export function TechnicalMonitorView({
     );
   }, [scopedSnaps, targetUrl, strategy]);
 
-  const activeSnapTs = activeSnap ? getTimestampMs(activeSnap.createdAt) : 0;
-  const activeSnapAgeMs = activeSnapTs > 0 ? Math.max(0, Date.now() - activeSnapTs) : 0;
+  const activeSnapMeasuredIso = activeSnapMeta?.measuredAt || '';
+  const activeSnapTs = activeSnap
+    ? (activeSnapMeasuredIso ? Date.parse(activeSnapMeasuredIso) : 0) ||
+      getTimestampMs(activeSnap.createdAt)
+    : 0;
+  const activeSnapAgeMs = activeSnapTs > 0 ? Math.max(0, nowTickMs - activeSnapTs) : 0;
   const activeSnapWithin24h = Boolean(
     activeSnap && activeSnapTs > 0 && activeSnapAgeMs < PSI_CACHE_TTL_MS
   );
@@ -296,7 +486,41 @@ export function TechnicalMonitorView({
     ? Math.max(0, PSI_CACHE_TTL_MS - activeSnapAgeMs)
     : 0;
 
+  const formContextKey = `${activeSite?.id || ''}::${normalizedFormUrl}::${strategy}`;
+  const explicitCooldownUntil = forceCooldownByKey[formContextKey] || 0;
+  const cachedMatchTs = cachedMatchForForm ? getTimestampMs(cachedMatchForForm.createdAt) : 0;
+  const derivedCooldownUntil =
+    cachedMatchTs > 0 ? cachedMatchTs + FORCE_REFRESH_COOLDOWN_MS : 0;
+  const forceCooldownUntil = Math.max(explicitCooldownUntil, derivedCooldownUntil);
+  const forceCooldownRemainingMs =
+    forceCooldownUntil > nowTickMs ? forceCooldownUntil - nowTickMs : 0;
+
+  const activeRateLimit =
+    rateLimitCooldown && rateLimitCooldown.untilMs > nowTickMs ? rateLimitCooldown : null;
+
+  // Lightweight 1s timer only while a cooldown or temporary rate-limit countdown is active
+  useEffect(() => {
+    const hasActiveCountdown =
+      forceCooldownUntil > Date.now() || (rateLimitCooldown && rateLimitCooldown.untilMs > Date.now());
+    if (!hasActiveCountdown) return;
+    const t = setInterval(() => setNowTickMs(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [forceCooldownUntil, rateLimitCooldown]);
+
   const activeQuotaBlock = isQuotaBlockActive(quotaBlock) ? quotaBlock : null;
+
+  const activeAvailability = useMemo(
+    () => (activeSnap ? resolveSnapshotMetricAvailability(activeSnap, activeSnapMeta) : null),
+    [activeSnap, activeSnapMeta]
+  );
+
+  const activeCrawlIncomplete = Boolean(
+    activeSnap &&
+      (activeSnapMeta?.crawlChecksIncomplete ||
+        `${activeSnap.robotsStatus || ''} ${activeSnap.sitemapStatus || ''}`
+          .toLowerCase()
+          .match(/timed out|incomplete/))
+  );
 
   const latestCrawl = useMemo(() => {
     if (!activeSite) return null;
@@ -324,7 +548,7 @@ export function TechnicalMonitorView({
   }, [latestCrawl]);
 
   const auditFindings = useMemo<TechnicalFinding[]>(() => {
-    if (!activeSnap) return [];
+    if (!activeSnap || !activeAvailability) return [];
     const findings: TechnicalFinding[] = [];
 
     if (activeSnap.seoScore < 90) {
@@ -351,7 +575,7 @@ export function TechnicalMonitorView({
       });
     }
 
-    if (activeSnap.lcpMs > 2500) {
+    if (activeAvailability.lcp !== 'unavailable' && activeSnap.lcpMs > 2500) {
       findings.push({
         severity: activeSnap.lcpMs > 4000 ? 'Critical' : 'Warning',
         tone: activeSnap.lcpMs > 4000 ? 'danger' : 'warning',
@@ -363,7 +587,7 @@ export function TechnicalMonitorView({
       });
     }
 
-    if (activeSnap.cls > 0.1) {
+    if (activeAvailability.cls !== 'unavailable' && activeSnap.cls > 0.1) {
       findings.push({
         severity: activeSnap.cls > 0.25 ? 'Critical' : 'Warning',
         tone: activeSnap.cls > 0.25 ? 'danger' : 'warning',
@@ -375,19 +599,19 @@ export function TechnicalMonitorView({
       });
     }
 
-    if (activeSnap.inpMs > 200) {
+    if (activeAvailability.inp !== 'unavailable' && activeSnap.inpMs > 200) {
       findings.push({
         severity: activeSnap.inpMs > 500 ? 'Critical' : 'Warning',
         tone: activeSnap.inpMs > 500 ? 'danger' : 'warning',
-        area: 'INP / FID',
-        title: `Interaction responsiveness is ${activeSnap.inpMs}ms`,
+        area: 'INP',
+        title: `Interaction to Next Paint is ${activeSnap.inpMs}ms`,
         impact: 'Target is <= 200ms for smooth user interactions.',
         recommendation:
           'Defer non-critical third-party JavaScript, break up long main-thread tasks, and minimize heavy DOM hydration.',
       });
     }
 
-    if (activeSnap.ttfbMs > 800) {
+    if (activeAvailability.ttfb !== 'unavailable' && activeSnap.ttfbMs > 800) {
       findings.push({
         severity: activeSnap.ttfbMs > 1800 ? 'Critical' : 'Warning',
         tone: activeSnap.ttfbMs > 1800 ? 'danger' : 'warning',
@@ -431,6 +655,18 @@ export function TechnicalMonitorView({
       });
     }
 
+    if (activeCrawlIncomplete) {
+      findings.push({
+        severity: 'Info',
+        tone: 'info',
+        area: 'Crawl Verification',
+        title: 'robots.txt or sitemap.xml check was incomplete',
+        impact: 'Timeout prevented authoritative crawlability verification during the audit.',
+        recommendation:
+          'Incomplete crawl directive checks are not treated as authoritative for 24h and will automatically re-verify on your next cached or live check.',
+      });
+    }
+
     if (crawlTechSummary) {
       if (crawlTechSummary.missingCanonicalCount > 0) {
         findings.push({
@@ -467,7 +703,7 @@ export function TechnicalMonitorView({
     });
 
     return findings;
-  }, [activeSnap, crawlTechSummary]);
+  }, [activeSnap, activeAvailability, activeCrawlIncomplete, crawlTechSummary]);
 
   const filteredHistory = useMemo(() => {
     if (historyDeviceFilter === 'all') return scopedSnaps;
@@ -485,112 +721,260 @@ export function TechnicalMonitorView({
     );
   }
 
+  const cancelRunningAudit = () => {
+    if (!running) return;
+    requestSeqRef.current++;
+    inFlightControllerRef.current?.abort(new DOMException('Cancelled by user', 'AbortError'));
+    inFlightControllerRef.current = null;
+    setRunning(false);
+    setPendingCheck(null);
+    toast({
+      title: 'Audit cancelled',
+      description: 'Previous valid snapshots remain preserved.',
+      variant: 'info',
+    });
+  };
+
   const handleStrategySelect = (nextStrategy: 'mobile' | 'desktop') => {
-    if (running || nextStrategy === strategy) return;
+    if (nextStrategy === strategy) return;
+    if (running) {
+      requestSeqRef.current++;
+      inFlightControllerRef.current?.abort(new DOMException('Switched device strategy', 'AbortError'));
+      inFlightControllerRef.current = null;
+      setRunning(false);
+      setPendingCheck(null);
+    }
     setStrategy(nextStrategy);
     setActiveSnapId('');
     setErrorDetail(null);
     setCacheNotice(null);
   };
 
-  const runCheck = async (urlToTest: string, strat: 'mobile' | 'desktop') => {
+  const updateLiveMeta = (meta: SnapshotLiveMeta) => {
+    setLiveMetaById((prev) => {
+      const prior = prev[meta.id];
+      const merged: SnapshotLiveMeta = {
+        ...meta,
+        metricAvailability: meta.metricAvailability ?? prior?.metricAvailability,
+        fieldMetrics: meta.fieldMetrics ?? prior?.fieldMetrics,
+        crawlChecksIncomplete: meta.crawlChecksIncomplete ?? prior?.crawlChecksIncomplete,
+      };
+      const next = { ...prev, [meta.id]: merged };
+      persistLiveMetaMap(next);
+      return next;
+    });
+  };
+
+  const runCheck = async (
+    urlToTest: string,
+    strat: 'mobile' | 'desktop',
+    opts?: { forceRefresh?: boolean }
+  ) => {
     const trimmed = urlToTest.trim();
+    const forceRefresh = Boolean(opts?.forceRefresh);
     if (!trimmed || running) return;
+
+    const reqWebsiteId = activeSite.id;
+    const reqNormalizedUrl = normalizePublicUrl(trimmed);
+    const contextKey = `${reqWebsiteId}::${reqNormalizedUrl}::${strat}`;
 
     setErrorDetail(null);
     setCacheNotice(null);
 
-    // Prevent duplicate PageSpeed API calls by reusing any <24h cached snapshot for this exact URL + strategy
-    const cachedSnap = findCached24hSnap(trimmed, strat);
-    if (cachedSnap) {
-      const ageLabel = formatAgeLabel(Math.max(0, Date.now() - getTimestampMs(cachedSnap.createdAt)));
-      setTargetUrl(cachedSnap.url);
-      setStrategy(cachedSnap.strategy);
-      setActiveSnapId(cachedSnap.id);
-      setLastLiveMeta({ id: cachedSnap.id, cached: true });
-      setCacheNotice(
-        `Loaded cached ${strat === 'mobile' ? 'Mobile' : 'Desktop'} audit (${ageLabel}). Audits are cached separately per URL and device for 24 hours to prevent duplicate API calls.`
+    // 1. Default behavior preserves the 24h client cache without making an API call (unless Force Live Re-Audit)
+    if (!forceRefresh) {
+      const cachedSnap = findCached24hSnap(trimmed, strat);
+      const cachedAgeIncomplete =
+        cachedSnap &&
+        isRobotsOrSitemapIncompleteClient(cachedSnap.robotsStatus, cachedSnap.sitemapStatus);
+
+      if (cachedSnap && !cachedAgeIncomplete) {
+        const snapMs = getTimestampMs(cachedSnap.createdAt);
+        const ageLabel = formatAgeLabel(Math.max(0, Date.now() - snapMs));
+        setTargetUrl(cachedSnap.url);
+        setStrategy(cachedSnap.strategy);
+        setActiveSnapId(cachedSnap.id);
+        updateLiveMeta({
+          id: cachedSnap.id,
+          cacheSource: 'client_cache',
+          measuredAt:
+            snapMs > 0 ? new Date(snapMs).toISOString() : new Date().toISOString(),
+        });
+        setCacheNotice(
+          `Loaded cached ${strat === 'mobile' ? 'Mobile' : 'Desktop'} audit (measured ${ageLabel}). Audits stay cached per URL and device for 24h — use Force Live Re-Audit to re-measure.`
+        );
+        toast({
+          title: `Loaded cached ${strat} audit`,
+          description: `Perf ${cachedSnap.performanceScore}/100 · SEO ${cachedSnap.seoScore}/100 · ${ageLabel}`,
+          variant: 'info',
+        });
+        return;
+      }
+    } else {
+      const cooldownUntil = Math.max(
+        forceCooldownByKey[contextKey] || 0,
+        (() => {
+          const match = findCached24hSnap(trimmed, strat);
+          const ts = match ? getTimestampMs(match.createdAt) : 0;
+          return ts > 0 ? ts + FORCE_REFRESH_COOLDOWN_MS : 0;
+        })()
       );
-      toast({
-        title: `Loaded cached ${strat} audit`,
-        description: `Perf ${cachedSnap.performanceScore}/100 · SEO ${cachedSnap.seoScore}/100 · ${ageLabel}`,
-        variant: 'info',
-      });
-      return;
+      if (cooldownUntil > Date.now()) {
+        const rem = formatRemainingWindow(cooldownUntil - Date.now());
+        toast({
+          title: 'Force Live Re-Audit cooldown active',
+          description: `Please wait (${rem}) before forcing another live ${strat} audit on this URL.`,
+          variant: 'info',
+        });
+        return;
+      }
     }
 
     if (activeQuotaBlock) {
       toast({
         title: 'PageSpeed daily quota exhausted',
         description:
-          'Live API requests are paused until quota resets or a new PAGESPEED_API_KEY is configured.',
+          'Live API requests are paused until quota resets or a new PAGESPEED_API_KEY is configured. Cached snapshots remain viewable.',
         variant: 'error',
       });
       return;
     }
 
+    if (activeRateLimit) {
+      const rem = formatRemainingWindow(activeRateLimit.untilMs - Date.now());
+      toast({
+        title: 'Temporary rate limit cooldown active',
+        description: `Please wait (${rem}) before running another live check.`,
+        variant: 'info',
+      });
+      return;
+    }
+
+    const seq = ++requestSeqRef.current;
+    inFlightControllerRef.current?.abort();
+    const ctrl = new AbortController();
+    inFlightControllerRef.current = ctrl;
+
     setRunning(true);
-    setPendingCheck({ url: trimmed, strategy: strat });
+    setPendingCheck({ url: trimmed, strategy: strat, forceRefresh });
+
     try {
-      const data = await apiFetch<{
-        id: string;
-        url: string;
-        strategy: 'mobile' | 'desktop';
-        performanceScore: number;
-        seoScore: number;
-        lcpMs: number;
-        cached?: boolean;
-        cachedAt?: string;
-        durationMs?: number;
-        upstreamStatus?: number;
-        attempts?: number;
-      }>('/api/pagespeed/analyze', {
+      const data = await apiFetch<PageSpeedAnalyzeResponse>('/api/pagespeed/analyze', {
         method: 'POST',
+        signal: ctrl.signal,
+        timeoutMs: FRONTEND_PAGESPEED_TIMEOUT_MS,
         body: JSON.stringify({
-          websiteId: activeSite.id,
+          websiteId: reqWebsiteId,
           url: trimmed,
           strategy: strat,
+          forceRefresh,
         }),
       });
 
-      setStrategy(data.strategy || strat);
-      setTargetUrl(data.url || trimmed);
-      setActiveSnapId(data.id);
-      setLastLiveMeta({
+      // Ignore stale response if user switched website, device, URL, or started another check
+      if (
+        requestSeqRef.current !== seq ||
+        activeContextRef.current.websiteId !== reqWebsiteId ||
+        activeContextRef.current.strategy !== strat
+      ) {
+        return;
+      }
+
+      const measuredAtIso = data.measuredAt || data.createdAt || data.cachedAt || new Date().toISOString();
+      const immediateSnap: TechnicalSnapshot = {
         id: data.id,
-        cached: Boolean(data.cached),
+        ownerId: data.ownerId || '',
+        websiteId: data.websiteId || reqWebsiteId,
+        url: data.url || trimmed,
+        strategy: data.strategy || strat,
+        performanceScore: data.performanceScore,
+        seoScore: data.seoScore,
+        accessibilityScore: data.accessibilityScore,
+        bestPracticesScore: data.bestPracticesScore,
+        lcpMs: data.lcpMs,
+        cls: data.cls,
+        inpMs: data.inpMs,
+        fcpMs: data.fcpMs,
+        ttfbMs: data.ttfbMs,
+        robotsStatus: data.robotsStatus,
+        sitemapStatus: data.sitemapStatus,
+        opportunities: Array.isArray(data.opportunities) ? data.opportunities : [],
+        createdAt: measuredAtIso,
+      };
+
+      // Immediately render validated metrics from API response without waiting for Firestore onSnapshot
+      setOptimisticSnaps((prev) => ({ ...prev, [data.id]: immediateSnap }));
+      setStrategy(immediateSnap.strategy);
+      setTargetUrl(immediateSnap.url);
+      setActiveSnapId(data.id);
+
+      const resolvedSource: CacheSourceKind = data.cached
+        ? data.cacheSource === 'firestore'
+          ? 'firestore'
+          : 'server_memory'
+        : 'live';
+
+      updateLiveMeta({
+        id: data.id,
+        cacheSource: resolvedSource,
+        measuredAt: measuredAtIso,
+        retrievedAt: data.retrievedAt,
         durationMs: data.durationMs,
         upstreamStatus: data.upstreamStatus,
         attempts: data.attempts,
+        forceRefreshed: Boolean(data.forceRefreshed),
+        crawlChecksIncomplete: Boolean(data.crawlChecksIncomplete),
+        metricAvailability: data.metricAvailability,
+        fieldMetrics: data.fieldMetrics,
       });
 
+      if (!data.cached) {
+        const measuredMs = Date.parse(measuredAtIso) || Date.now();
+        setForceCooldownByKey((prev) => ({
+          ...prev,
+          [`${reqWebsiteId}::${normalizePublicUrl(immediateSnap.url)}::${immediateSnap.strategy}`]:
+            measuredMs + FORCE_REFRESH_COOLDOWN_MS,
+        }));
+      }
+
       if (data.cached) {
+        const ageMs = Math.max(0, Date.now() - (Date.parse(measuredAtIso) || Date.now()));
         setCacheNotice(
-          `Loaded 24-hour cached ${strat === 'mobile' ? 'Mobile' : 'Desktop'} result from server without calling Google PageSpeed again.`
+          `Loaded 24h ${resolvedSource === 'firestore' ? 'Firestore' : 'server'} cached ${
+            strat === 'mobile' ? 'Mobile' : 'Desktop'
+          } result (measured ${formatAgeLabel(ageMs)}) without calling Google PageSpeed again.`
         );
       }
 
+      const lcpSummary = data.lcpMs > 0 ? `LCP ${(data.lcpMs / 1000).toFixed(2)}s` : 'LCP N/A';
       toast({
         title: data.cached
           ? `Loaded cached ${strat} audit`
-          : `Completed ${strat} PageSpeed audit`,
-        description: `Perf ${data.performanceScore}/100 · SEO ${data.seoScore}/100 · LCP ${(
-          data.lcpMs / 1000
-        ).toFixed(2)}s`,
+          : data.forceRefreshed
+          ? `Completed forced live ${strat} audit`
+          : `Completed live ${strat} PageSpeed audit`,
+        description: `Perf ${data.performanceScore}/100 · SEO ${data.seoScore}/100 · ${lcpSummary}`,
         variant: 'success',
       });
     } catch (err) {
+      if (
+        (err instanceof Error && err.name === 'AbortError') ||
+        ctrl.signal.aborted ||
+        requestSeqRef.current !== seq
+      ) {
+        return;
+      }
+
       const msg = err instanceof Error ? err.message : 'Unable to complete PageSpeed analysis.';
       const apiErr = err instanceof ApiRequestError ? err : null;
-      const isQuotaError =
-        Boolean(
-          apiErr &&
-            (apiErr.status === 429 ||
-              apiErr.code === 'PAGESPEED_QUOTA_EXCEEDED' ||
-              Boolean(apiErr.data?.quotaExceeded))
-        ) || /quota\s*exceeded|queries\s*per\s*day/i.test(msg);
+      const errCode = apiErr?.code || (typeof apiErr?.data?.code === 'string' ? apiErr.data.code : undefined);
 
-      if (isQuotaError) {
+      // Strictly separate genuine daily PSI quota exhaustion from burst rate limits, app limits, and cooldowns
+      const isDailyQuotaError =
+        errCode === 'PAGESPEED_QUOTA_EXCEEDED' ||
+        Boolean(apiErr?.data?.quotaExceeded === true);
+
+      if (isDailyQuotaError) {
         const data = apiErr?.data;
         const info: QuotaBlockInfo = {
           message: msg,
@@ -606,31 +990,105 @@ export function TechnicalMonitorView({
           // ignore storage errors
         }
         toast({
-          title: 'PageSpeed API quota exceeded',
-          description: 'Repeated retries are paused until the daily quota resets.',
+          title: 'PageSpeed daily API quota exceeded',
+          description: 'Live calls paused until daily reset. Saved snapshots remain viewable.',
+          variant: 'error',
+        });
+      } else if (errCode === 'FORCE_REFRESH_COOLDOWN') {
+        const retryIso =
+          typeof apiErr?.data?.retryAfter === 'string' ? apiErr.data.retryAfter : '';
+        const retrySec =
+          typeof apiErr?.data?.retryAfterSeconds === 'number' ? apiErr.data.retryAfterSeconds : 300;
+        const untilMs = retryIso ? Date.parse(retryIso) : Date.now() + retrySec * 1000;
+        setForceCooldownByKey((prev) => ({ ...prev, [contextKey]: untilMs }));
+        setErrorDetail({
+          message: msg,
+          status: 429,
+          code: errCode,
+          strategy: strat,
+          url: trimmed,
+        });
+        toast({
+          title: 'Force Live Re-Audit cooldown active',
+          description: msg,
+          variant: 'info',
+        });
+      } else if (
+        apiErr?.status === 429 ||
+        errCode === 'PAGESPEED_RATE_LIMITED' ||
+        errCode === 'APP_RATE_LIMITED'
+      ) {
+        const retryIso =
+          typeof apiErr?.data?.retryAfter === 'string' ? apiErr.data.retryAfter : '';
+        const retrySec =
+          typeof apiErr?.data?.retryAfterSeconds === 'number' ? apiErr.data.retryAfterSeconds : 60;
+        const untilMs =
+          retryIso && Number.isFinite(Date.parse(retryIso))
+            ? Date.parse(retryIso)
+            : Date.now() + retrySec * 1000;
+        setRateLimitCooldown({
+          message: msg,
+          untilMs,
+          code: errCode || 'RATE_LIMITED',
+        });
+        setErrorDetail({
+          message: msg,
+          status: 429,
+          code: errCode,
+          strategy: strat,
+          url: trimmed,
+        });
+        toast({
+          title:
+            errCode === 'APP_RATE_LIMITED'
+              ? 'Request rate limit reached'
+              : 'Temporary PageSpeed rate limit',
+          description: msg,
           variant: 'error',
         });
       } else {
         setErrorDetail({
           message: msg,
           status: apiErr?.status,
+          code: errCode,
           durationMs:
             typeof apiErr?.data?.durationMs === 'number' ? apiErr.data.durationMs : undefined,
           timeoutMs:
             typeof apiErr?.data?.timeoutMs === 'number' ? apiErr.data.timeoutMs : undefined,
+          correlationId:
+            typeof apiErr?.data?.correlationId === 'string' ? apiErr.data.correlationId : undefined,
           strategy: strat,
           url: trimmed,
         });
         toast({ title: 'Technical audit failed', description: msg, variant: 'error' });
       }
     } finally {
-      setRunning(false);
-      setPendingCheck(null);
+      if (inFlightControllerRef.current === ctrl) {
+        inFlightControllerRef.current = null;
+      }
+      if (requestSeqRef.current === seq) {
+        setRunning(false);
+        setPendingCheck(null);
+      }
     }
   };
 
   const mobileCount = scopedSnaps.filter((s) => s.strategy === 'mobile').length;
   const desktopCount = scopedSnaps.filter((s) => s.strategy === 'desktop').length;
+
+  const sourceStatusBadge = (() => {
+    if (!activeSnap) return null;
+    if (activeSnapMeta?.cacheSource === 'live') {
+      return { label: 'Live Result', tone: 'success' as const };
+    }
+    if (activeSnapMeta?.cacheSource === 'server_memory' || activeSnapMeta?.cacheSource === 'firestore') {
+      return { label: 'Cached Result (24h Server)', tone: 'info' as const };
+    }
+    if (activeSnapWithin24h) {
+      return { label: 'Cached Result (24h)', tone: 'info' as const };
+    }
+    return { label: 'Saved Snapshot (>24h)', tone: 'neutral' as const };
+  })();
 
   return (
     <div className="space-y-6">
@@ -660,7 +1118,7 @@ export function TechnicalMonitorView({
         className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900"
       >
         <div className="grid grid-cols-1 gap-3.5 md:grid-cols-12 md:items-end">
-          <div className="md:col-span-6">
+          <div className="md:col-span-5">
             <label
               htmlFor="technical-url-input"
               className="mb-1.5 block text-[11px] font-medium text-slate-600 dark:text-slate-300"
@@ -673,6 +1131,7 @@ export function TechnicalMonitorView({
               required
               value={targetUrl}
               onChange={(e) => {
+                requestSeqRef.current++;
                 setTargetUrl(e.target.value);
                 setActiveSnapId('');
                 setErrorDetail(null);
@@ -695,7 +1154,6 @@ export function TechnicalMonitorView({
               <button
                 type="button"
                 onClick={() => handleStrategySelect('mobile')}
-                disabled={running}
                 aria-pressed={strategy === 'mobile'}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   strategy === 'mobile'
@@ -709,7 +1167,6 @@ export function TechnicalMonitorView({
               <button
                 type="button"
                 onClick={() => handleStrategySelect('desktop')}
-                disabled={running}
                 aria-pressed={strategy === 'desktop'}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
                   strategy === 'desktop'
@@ -723,11 +1180,11 @@ export function TechnicalMonitorView({
             </div>
           </div>
 
-          <div className="md:col-span-3">
+          <div className="md:col-span-4 flex flex-wrap gap-2">
             <button
               type="submit"
-              disabled={running || (Boolean(activeQuotaBlock) && !cachedMatchForForm)}
-              className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
+              disabled={running || ((Boolean(activeQuotaBlock) || Boolean(activeRateLimit)) && !cachedMatchForForm)}
+              className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
             >
               {running ? (
                 <Loader2 className="h-4 w-4 animate-spin shrink-0" />
@@ -738,14 +1195,44 @@ export function TechnicalMonitorView({
               )}
               <span>
                 {running
-                  ? 'Running Audit...'
+                  ? pendingCheck?.forceRefresh
+                    ? 'Forcing Live Audit...'
+                    : 'Running Audit...'
                   : cachedMatchForForm
                   ? `Load 24h Cached (${strategy === 'mobile' ? 'Mobile' : 'Desktop'})`
                   : activeQuotaBlock
                   ? 'Daily Quota Exhausted'
+                  : activeRateLimit
+                  ? 'Rate Limit Cooldown'
                   : 'Run Audit'}
               </span>
             </button>
+
+            {cachedMatchForForm && !running && (
+              <button
+                type="button"
+                onClick={() => runCheck(targetUrl, strategy, { forceRefresh: true })}
+                disabled={
+                  running ||
+                  Boolean(activeQuotaBlock) ||
+                  Boolean(activeRateLimit) ||
+                  forceCooldownRemainingMs > 0
+                }
+                title={
+                  forceCooldownRemainingMs > 0
+                    ? `Force Live Re-Audit cooldown (${formatRemainingWindow(forceCooldownRemainingMs)})`
+                    : `Bypass 24h cache and run a fresh live ${strategy} Google PageSpeed audit`
+                }
+                className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {forceCooldownRemainingMs > 0
+                    ? `Re-Audit (${formatRemainingWindow(forceCooldownRemainingMs).replace(' remaining', '')})`
+                    : 'Force Live Re-Audit'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </form>
@@ -755,24 +1242,35 @@ export function TechnicalMonitorView({
         <div
           role="status"
           aria-live="polite"
-          className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50/80 px-5 py-4 text-xs text-indigo-950 dark:border-indigo-900/60 dark:bg-indigo-950/30 dark:text-indigo-200"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50/80 px-5 py-4 text-xs text-indigo-950 dark:border-indigo-900/60 dark:bg-indigo-950/30 dark:text-indigo-200"
         >
           <div className="flex items-start gap-3">
             <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-indigo-600 dark:text-indigo-400" />
             <div>
               <div className="font-semibold">
-                Running {pendingCheck.strategy === 'mobile' ? 'Mobile' : 'Desktop'} Google PageSpeed Insights audit...
+                {pendingCheck.forceRefresh ? 'Forcing fresh live ' : 'Running '}
+                {pendingCheck.strategy === 'mobile' ? 'Mobile' : 'Desktop'} Google PageSpeed Insights audit...
               </div>
               <p className="mt-0.5 text-indigo-800/90 dark:text-indigo-300/80">
                 Inspecting <span className="font-mono">{pendingCheck.url}</span>.{' '}
                 {pendingCheck.strategy === 'mobile'
-                  ? 'Mobile Lighthouse throttled simulations typically take 15–40 seconds.'
-                  : 'Desktop Lighthouse audits typically take 8–25 seconds.'}
+                  ? 'Mobile Lighthouse throttled simulations can take up to 90 seconds on heavy sites.'
+                  : 'Desktop Lighthouse audits typically take 10–45 seconds.'}
               </p>
             </div>
           </div>
-          <div className="font-mono text-xs font-semibold tabular-nums text-indigo-700 dark:text-indigo-300">
-            Elapsed: {elapsedSeconds}s
+          <div className="flex items-center gap-3">
+            <span className="font-mono text-xs font-semibold tabular-nums text-indigo-700 dark:text-indigo-300">
+              Elapsed: {elapsedSeconds}s
+            </span>
+            <button
+              type="button"
+              onClick={cancelRunningAudit}
+              className="inline-flex h-8 items-center gap-1 rounded-md border border-indigo-300 bg-white px-2.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-300"
+            >
+              <X className="h-3 w-3" />
+              <span>Cancel</span>
+            </button>
           </div>
         </div>
       )}
@@ -789,13 +1287,29 @@ export function TechnicalMonitorView({
             <p>{activeQuotaBlock.message}</p>
             <p className="text-[11px] text-amber-800 dark:text-amber-300/90">
               {activeQuotaBlock.retryAfter
-                ? `Automatic retries are paused until ${new Date(activeQuotaBlock.retryAfter).toLocaleString()}. `
-                : 'Automatic retries are paused until the daily quota resets. '}
+                ? `Live checks are paused until ${new Date(activeQuotaBlock.retryAfter).toLocaleString()}. `
+                : 'Live checks are paused until the daily quota resets. '}
               {activeQuotaBlock.consumerProject
                 ? `Google Cloud consumer project: ${activeQuotaBlock.consumerProject}. `
                 : ''}
-              Saved Mobile and Desktop snapshots remain viewable below without consuming quota.
+              Saved and cached Mobile and Desktop snapshots remain viewable below without consuming quota.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* Temporary Rate-Limit Cooldown Banner */}
+      {activeRateLimit && !activeQuotaBlock && (
+        <div
+          role="status"
+          className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-5 py-3.5 text-xs text-amber-950 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200"
+        >
+          <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              Temporary Rate Limit Cooldown ({formatRemainingWindow(activeRateLimit.untilMs - nowTickMs)})
+            </div>
+            <p>{activeRateLimit.message} Cached snapshots remain accessible below.</p>
           </div>
         </div>
       )}
@@ -822,7 +1336,9 @@ export function TechnicalMonitorView({
                   {errorDetail.status ? ` (HTTP ${errorDetail.status})` : ''}
                 </div>
                 <p className="leading-relaxed">{errorDetail.message}</p>
-                {(errorDetail.durationMs !== undefined || errorDetail.timeoutMs !== undefined) && (
+                {(errorDetail.durationMs !== undefined ||
+                  errorDetail.timeoutMs !== undefined ||
+                  errorDetail.correlationId) && (
                   <p className="font-mono text-[11px] tabular-nums text-red-700/90 dark:text-red-300/80">
                     {errorDetail.durationMs !== undefined
                       ? `Request duration: ${(errorDetail.durationMs / 1000).toFixed(1)}s`
@@ -831,8 +1347,9 @@ export function TechnicalMonitorView({
                       ? ' · '
                       : ''}
                     {errorDetail.timeoutMs !== undefined
-                      ? `Configured API timeout: ${Math.round(errorDetail.timeoutMs / 1000)}s`
+                      ? `Upstream timeout: ${Math.round(errorDetail.timeoutMs / 1000)}s`
                       : ''}
+                    {errorDetail.correlationId ? ` · Ref: ${errorDetail.correlationId}` : ''}
                   </p>
                 )}
               </div>
@@ -841,7 +1358,7 @@ export function TechnicalMonitorView({
               <button
                 type="button"
                 onClick={() => runCheck(errorDetail.url, errorDetail.strategy)}
-                disabled={running}
+                disabled={running || Boolean(activeQuotaBlock) || Boolean(activeRateLimit)}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-red-600 px-3.5 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
               >
                 <RefreshCw className="h-3.5 w-3.5" />
@@ -850,10 +1367,7 @@ export function TechnicalMonitorView({
               {errorDetail.strategy === 'mobile' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setStrategy('desktop');
-                    setErrorDetail(null);
-                  }}
+                  onClick={() => handleStrategySelect('desktop')}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 text-xs font-medium text-red-800 hover:bg-red-100/60 dark:border-red-800 dark:bg-slate-900 dark:text-red-300 whitespace-nowrap"
                 >
                   <Monitor className="h-3.5 w-3.5" />
@@ -866,7 +1380,7 @@ export function TechnicalMonitorView({
       )}
 
       {/* Results View: Strict Device Matching */}
-      {!activeSnap ? (
+      {!activeSnap || !activeAvailability ? (
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white/70 px-6 py-12 text-center dark:border-slate-700 dark:bg-slate-900/50">
           <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400">
             {strategy === 'mobile' ? (
@@ -893,7 +1407,7 @@ export function TechnicalMonitorView({
             <button
               type="button"
               onClick={() => runCheck(targetUrl || activeSite.url, strategy)}
-              disabled={running || Boolean(activeQuotaBlock)}
+              disabled={running || Boolean(activeQuotaBlock) || Boolean(activeRateLimit)}
               className="inline-flex h-10 items-center gap-2 rounded-lg bg-indigo-600 px-4 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
             >
               <RefreshCw className="h-3.5 w-3.5" />
@@ -921,7 +1435,7 @@ export function TechnicalMonitorView({
         </div>
       ) : (
         <>
-          {/* Result Metadata Banner: Device + Cached/Live + Audit Time + Cache Age */}
+          {/* Result Metadata Banner: Device + Cached/Live + Original Measurement Time + Cache Age */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3 text-xs dark:border-slate-800 dark:bg-slate-900">
             <div className="flex flex-wrap items-center gap-2.5 min-w-0">
               <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
@@ -935,22 +1449,9 @@ export function TechnicalMonitorView({
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                 ·
               </span>
-              <StatusText
-                label={
-                  lastLiveMeta?.id === activeSnap.id && !lastLiveMeta.cached
-                    ? 'Live Result'
-                    : activeSnapWithin24h
-                    ? 'Cached Result (24h)'
-                    : 'Saved Snapshot'
-                }
-                tone={
-                  lastLiveMeta?.id === activeSnap.id && !lastLiveMeta.cached
-                    ? 'success'
-                    : activeSnapWithin24h
-                    ? 'info'
-                    : 'neutral'
-                }
-              />
+              {sourceStatusBadge && (
+                <StatusText label={sourceStatusBadge.label} tone={sourceStatusBadge.tone} />
+              )}
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-700">
                 ·
               </span>
@@ -962,20 +1463,18 @@ export function TechnicalMonitorView({
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
               {activeSnapTs > 0 && (
                 <span>
-                  Last audit: {new Date(activeSnapTs).toLocaleString()} ({formatAgeLabel(activeSnapAgeMs)})
+                  Measured: {new Date(activeSnapTs).toLocaleString()} ({formatAgeLabel(activeSnapAgeMs)})
                 </span>
               )}
               {activeSnapWithin24h && (
-                <span>· {formatRemainingWindow(activeSnapCacheRemainingMs)}</span>
+                <span>· Cache: {formatRemainingWindow(activeSnapCacheRemainingMs)}</span>
               )}
-              {lastLiveMeta?.id === activeSnap.id &&
-                !lastLiveMeta.cached &&
-                lastLiveMeta.durationMs !== undefined && (
-                  <span>
-                    · {(lastLiveMeta.durationMs / 1000).toFixed(1)}s
-                    {lastLiveMeta.upstreamStatus ? ` (HTTP ${lastLiveMeta.upstreamStatus})` : ''}
-                  </span>
-                )}
+              {activeSnapMeta?.cacheSource === 'live' && activeSnapMeta.durationMs !== undefined && (
+                <span>
+                  · {(activeSnapMeta.durationMs / 1000).toFixed(1)}s
+                  {activeSnapMeta.upstreamStatus ? ` (HTTP ${activeSnapMeta.upstreamStatus})` : ''}
+                </span>
+              )}
             </div>
           </div>
 
@@ -1013,71 +1512,148 @@ export function TechnicalMonitorView({
 
           {/* Core Web Vitals Summary & Crawlability Directives */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="lg:col-span-8 rounded-xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                   <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Core Web Vitals Summary ({activeSnap.strategy === 'mobile' ? 'Mobile' : 'Desktop'})
+                    Core Web Vitals Summary ({activeSnap.strategy === 'mobile' ? 'Mobile' : 'Desktop'} · Lighthouse Lab)
                   </h3>
                 </div>
                 <span className="truncate max-w-xs font-mono text-[11px] text-slate-500 dark:text-slate-400">
                   {activeSnap.url}
                 </span>
               </div>
+
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                 {[
                   {
+                    key: 'lcp' as const,
                     name: 'LCP',
+                    avail: activeAvailability.lcp,
                     val: `${(activeSnap.lcpMs / 1000).toFixed(2)}s`,
                     target: '<= 2.5s',
                     tone: vitalTone('lcp', activeSnap.lcpMs),
                   },
                   {
+                    key: 'cls' as const,
                     name: 'CLS',
+                    avail: activeAvailability.cls,
                     val: activeSnap.cls.toFixed(3),
                     target: '<= 0.10',
                     tone: vitalTone('cls', activeSnap.cls),
                   },
                   {
-                    name: 'INP / FID',
+                    key: 'inp' as const,
+                    name: 'INP',
+                    avail: activeAvailability.inp,
                     val: `${activeSnap.inpMs}ms`,
                     target: '<= 200ms',
                     tone: vitalTone('inp', activeSnap.inpMs),
                   },
                   {
+                    key: 'fcp' as const,
                     name: 'FCP',
+                    avail: activeAvailability.fcp,
                     val: `${(activeSnap.fcpMs / 1000).toFixed(2)}s`,
                     target: '<= 1.8s',
                     tone: vitalTone('fcp', activeSnap.fcpMs),
                   },
                   {
+                    key: 'ttfb' as const,
                     name: 'TTFB',
+                    avail: activeAvailability.ttfb,
                     val: `${activeSnap.ttfbMs}ms`,
                     target: '<= 800ms',
                     tone: vitalTone('ttfb', activeSnap.ttfbMs),
                   },
-                ].map((m) => (
-                  <div
-                    key={m.name}
-                    className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"
-                  >
-                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      {m.name}
+                ].map((m) => {
+                  const isUnavailable = m.avail === 'unavailable';
+                  return (
+                    <div
+                      key={m.name}
+                      className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"
+                    >
+                      <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                        <span>{m.name}</span>
+                        <span className="font-mono text-[9px] uppercase text-slate-400">
+                          {m.avail === 'field_crux'
+                            ? 'Field'
+                            : m.avail === 'lab'
+                            ? 'Lab'
+                            : 'N/A'}
+                        </span>
+                      </div>
+                      <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                        {isUnavailable ? 'Unavailable' : m.val}
+                      </div>
+                      <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px]">
+                        <span className="font-mono text-slate-400">{m.target}</span>
+                        {isUnavailable ? (
+                          <StatusText label="Unavailable" tone="neutral" />
+                        ) : (
+                          <StatusText
+                            label={m.tone === 'success' ? 'Good' : m.tone === 'warning' ? 'Fair' : 'Poor'}
+                            tone={m.tone}
+                          />
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-1 font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                      {m.val}
-                    </div>
-                    <div className="mt-1.5 flex items-center justify-between gap-1 text-[10px]">
-                      <span className="font-mono text-slate-400">{m.target}</span>
-                      <StatusText
-                        label={m.tone === 'success' ? 'Good' : m.tone === 'warning' ? 'Fair' : 'Poor'}
-                        tone={m.tone}
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
+
+              {/* Distinct Real-User Field Data (CrUX 28-day) when returned on live check */}
+              {activeSnapMeta?.fieldMetrics && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-[11px] dark:border-slate-700/80 dark:bg-slate-800/40">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
+                      <Users className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>
+                        Real-User Field Data (CrUX 28-day p75
+                        {activeSnapMeta.fieldMetrics.originFallback ? ' · Origin Summary' : ' · URL Level'})
+                      </span>
+                    </span>
+                    {activeSnapMeta.fieldMetrics.overallCategory && (
+                      <span className="font-mono text-[10px] uppercase text-slate-500 dark:text-slate-400">
+                        Overall: {activeSnapMeta.fieldMetrics.overallCategory}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <span>
+                      LCP:{' '}
+                      {activeSnapMeta.fieldMetrics.lcpMs !== undefined
+                        ? `${(activeSnapMeta.fieldMetrics.lcpMs / 1000).toFixed(2)}s`
+                        : 'Unavailable'}
+                    </span>
+                    <span>
+                      INP:{' '}
+                      {activeSnapMeta.fieldMetrics.inpMs !== undefined
+                        ? `${activeSnapMeta.fieldMetrics.inpMs}ms`
+                        : 'Unavailable'}
+                    </span>
+                    <span>
+                      CLS:{' '}
+                      {activeSnapMeta.fieldMetrics.cls !== undefined
+                        ? activeSnapMeta.fieldMetrics.cls.toFixed(3)
+                        : 'Unavailable'}
+                    </span>
+                    <span>
+                      FCP:{' '}
+                      {activeSnapMeta.fieldMetrics.fcpMs !== undefined
+                        ? `${(activeSnapMeta.fieldMetrics.fcpMs / 1000).toFixed(2)}s`
+                        : 'Unavailable'}
+                    </span>
+                    <span>
+                      TTFB:{' '}
+                      {activeSnapMeta.fieldMetrics.ttfbMs !== undefined
+                        ? `${activeSnapMeta.fieldMetrics.ttfbMs}ms`
+                        : 'Unavailable'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="lg:col-span-4 rounded-xl border border-slate-200 bg-white p-5 space-y-3 dark:border-slate-800 dark:bg-slate-900">
@@ -1095,8 +1671,8 @@ export function TechnicalMonitorView({
                     tone={
                       activeSnap.robotsStatus?.includes('Blocked')
                         ? 'danger'
-                        : activeSnap.robotsStatus?.includes('Missing') ||
-                          activeSnap.robotsStatus?.includes('timed out')
+                        : isRobotsOrSitemapIncompleteClient(activeSnap.robotsStatus, '') ||
+                          activeSnap.robotsStatus?.includes('Missing')
                         ? 'warning'
                         : 'success'
                     }
@@ -1107,13 +1683,18 @@ export function TechnicalMonitorView({
                   <StatusText
                     label={activeSnap.sitemapStatus || 'Checked'}
                     tone={
-                      activeSnap.sitemapStatus?.includes('Missing') ||
-                      activeSnap.sitemapStatus?.includes('timed out')
+                      isRobotsOrSitemapIncompleteClient('', activeSnap.sitemapStatus) ||
+                      activeSnap.sitemapStatus?.includes('Missing')
                         ? 'warning'
                         : 'success'
                     }
                   />
                 </div>
+                {activeCrawlIncomplete && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                    Incomplete robots/sitemap check will automatically re-verify without waiting 24h.
+                  </p>
+                )}
                 {crawlTechSummary ? (
                   <>
                     <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-800/60">
@@ -1231,9 +1812,10 @@ export function TechnicalMonitorView({
                 <div className="divide-y divide-slate-200 max-h-[420px] overflow-y-auto dark:divide-slate-800">
                   {filteredHistory.map((snap) => {
                     const snapTs = getTimestampMs(snap.createdAt);
-                    const snapAge = snapTs > 0 ? Math.max(0, Date.now() - snapTs) : 0;
+                    const snapAge = snapTs > 0 ? Math.max(0, nowTickMs - snapTs) : 0;
                     const snapWithin24h = snapTs > 0 && snapAge < PSI_CACHE_TTL_MS;
-                    const recheckBlocked = Boolean(activeQuotaBlock) && !snapWithin24h;
+                    const recheckBlocked =
+                      (Boolean(activeQuotaBlock) || Boolean(activeRateLimit)) && !snapWithin24h;
                     const isSelected = activeSnap.id === snap.id;
 
                     return (
@@ -1248,6 +1830,7 @@ export function TechnicalMonitorView({
                         <button
                           type="button"
                           onClick={() => {
+                            requestSeqRef.current++;
                             setTargetUrl(snap.url);
                             setStrategy(snap.strategy);
                             setActiveSnapId(snap.id);
@@ -1268,7 +1851,9 @@ export function TechnicalMonitorView({
                             <span>·</span>
                             <span>SEO {snap.seoScore}</span>
                             <span>·</span>
-                            <span>LCP {(snap.lcpMs / 1000).toFixed(1)}s</span>
+                            <span>
+                              {snap.lcpMs > 0 ? `LCP ${(snap.lcpMs / 1000).toFixed(1)}s` : 'LCP N/A'}
+                            </span>
                             {snapTs > 0 && (
                               <>
                                 <span aria-hidden="true">·</span>
@@ -1283,7 +1868,7 @@ export function TechnicalMonitorView({
                           disabled={running || recheckBlocked}
                           title={
                             recheckBlocked
-                              ? 'Daily PageSpeed API quota exhausted'
+                              ? 'Live API calls temporarily paused'
                               : snapWithin24h
                               ? 'Within 24h cache window (loads cached result)'
                               : `Run fresh ${snap.strategy} audit`
@@ -1304,4 +1889,9 @@ export function TechnicalMonitorView({
       )}
     </div>
   );
+}
+
+function isRobotsOrSitemapIncompleteClient(robotsStatus?: string, sitemapStatus?: string): boolean {
+  const combined = `${robotsStatus || ''} ${sitemapStatus || ''}`.toLowerCase();
+  return combined.includes('timed out') || combined.includes('incomplete');
 }

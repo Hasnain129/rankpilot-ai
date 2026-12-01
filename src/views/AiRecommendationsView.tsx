@@ -124,7 +124,19 @@ export function AiRecommendationsView({
     const latestCrawl = siteCrawls.find((c) => c.websiteId === site.id);
     const latestGsc = gscSnapshots.find((g) => g.websiteId === site.id);
     const latestGa4 = analyticsSnapshots.find((a) => a.websiteId === site.id);
-    const latestTech = technicalSnapshots.find((t) => t.websiteId === site.id);
+    const siteTechs = technicalSnapshots.filter((t) => t.websiteId === site.id);
+    const latestMobileTech = siteTechs.find((t) => t.strategy === 'mobile');
+    const latestDesktopTech = siteTechs.find((t) => t.strategy === 'desktop');
+    const formatTechSummary = (t: TechnicalSnapshot) => {
+      const lcpPart = t.lcpMs > 0 ? `LCP ${(t.lcpMs / 1000).toFixed(2)}s` : 'LCP unavailable';
+      const clsPart = t.cls > 0 ? `CLS ${t.cls}` : 'CLS unavailable';
+      const inpPart = t.inpMs > 0 ? `INP ${t.inpMs}ms` : 'INP unavailable';
+      return `PageSpeed (${t.strategy}): Perf ${t.performanceScore}, SEO ${t.seoScore}, ${lcpPart}, ${clsPart}, ${inpPart}, Robots=${t.robotsStatus}, Sitemap=${t.sitemapStatus}. Top Opportunities: ${t.opportunities.slice(0, 4).map((o) => o.title).join('; ')}`;
+    };
+    const techSummaryLines = [
+      latestMobileTech ? formatTechSummary(latestMobileTech) : null,
+      latestDesktopTech ? formatTechSummary(latestDesktopTech) : null,
+    ].filter(Boolean);
 
     const contextSummary = [
       `Website: ${site.name} (${site.url}), SEO Score: ${site.seoScore}/100`,
@@ -137,9 +149,7 @@ export function AiRecommendationsView({
       latestGsc
         ? `Google Search Console: ${latestGsc.totalClicks} clicks, ${latestGsc.totalImpressions} impressions, CTR ${latestGsc.avgCtr}%, Avg Pos ${latestGsc.avgPosition}. Low CTR / High Impression queries: ${latestGsc.topQueries.filter((q) => q.impressions > 50 && q.position > 4).slice(0, 6).map((q) => `"${q.query}" (pos ${q.position}, ${q.impressions} impr)`).join('; ')}`
         : 'GSC not synced yet.',
-      latestTech
-        ? `PageSpeed (${latestTech.strategy}): Perf ${latestTech.performanceScore}, SEO ${latestTech.seoScore}, LCP ${(latestTech.lcpMs / 1000).toFixed(2)}s, CLS ${latestTech.cls}, INP ${latestTech.inpMs}ms, Robots=${latestTech.robotsStatus}, Sitemap=${latestTech.sitemapStatus}. Top Opportunities: ${latestTech.opportunities.slice(0, 4).map((o) => o.title).join('; ')}`
-        : 'PageSpeed not checked yet.',
+      techSummaryLines.length > 0 ? techSummaryLines.join('\n') : 'PageSpeed not checked yet.',
       latestGa4
         ? `GA4 (${latestGa4.dateRangeStart} to ${latestGa4.dateRangeEnd}): ${latestGa4.sessions} sessions, ${latestGa4.organicSessions} organic, ${latestGa4.conversions} conversions (${latestGa4.conversionRate}%).`
         : 'GA4 not synced yet.',

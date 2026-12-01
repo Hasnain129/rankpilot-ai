@@ -498,9 +498,12 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
   robotsBlockingAll: boolean;
   sitemapFound: boolean;
   sitemapUrls: string[];
+  incomplete?: boolean;
 }> {
   let robotsTxtFound = false;
   let robotsBlockingAll = false;
+  let robotsCheckIncomplete = false;
+  let sitemapCheckIncomplete = false;
   const sitemapCandidates: string[] = [];
 
   try {
@@ -534,12 +537,14 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
             }
           }
         }
+      } else if (res.status >= 500 || res.status === 429 || res.status === 408) {
+        robotsCheckIncomplete = true;
       }
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    // ignore robots errors
+    robotsCheckIncomplete = true;
   }
 
   if (sitemapCandidates.length === 0) {
@@ -563,7 +568,12 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
           signal: ctrl.signal,
           headers: { 'User-Agent': 'RankPilotBot/1.0' },
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status >= 500 || res.status === 429 || res.status === 408) {
+            sitemapCheckIncomplete = true;
+          }
+          return;
+        }
         const xml = await res.text();
         if (!xml.includes('<urlset') && !xml.includes('<sitemapindex')) return;
         sitemapFound = true;
@@ -593,7 +603,7 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
         clearTimeout(timer);
       }
     } catch {
-      // ignore invalid sitemap
+      sitemapCheckIncomplete = true;
     }
   };
 
@@ -607,6 +617,7 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
     robotsBlockingAll,
     sitemapFound,
     sitemapUrls: discoveredUrls,
+    incomplete: robotsCheckIncomplete || (!sitemapFound && sitemapCheckIncomplete),
   };
 }
 

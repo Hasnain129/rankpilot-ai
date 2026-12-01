@@ -428,6 +428,26 @@ export interface TrackedKeyword {
   updatedAt?: unknown;
 }
 
+export type MetricSourceStatus = 'lab' | 'field_crux' | 'unavailable';
+
+export interface TechnicalMetricAvailability {
+  lcp: MetricSourceStatus;
+  cls: MetricSourceStatus;
+  inp: MetricSourceStatus;
+  fcp: MetricSourceStatus;
+  ttfb: MetricSourceStatus;
+}
+
+export interface TechnicalFieldMetrics {
+  overallCategory?: string;
+  originFallback: boolean;
+  lcpMs?: number;
+  inpMs?: number;
+  cls?: number;
+  fcpMs?: number;
+  ttfbMs?: number;
+}
+
 export interface TechnicalSnapshot {
   id: string;
   ownerId: string;

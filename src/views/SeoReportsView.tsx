@@ -57,7 +57,10 @@ export function SeoReportsView({
   const latestAudit = bySite(seoAudits)[0] || null;
   const latestGsc = bySite(gscSnapshots)[0] || null;
   const latestGa4 = bySite(analyticsSnapshots)[0] || null;
-  const latestTech = bySite(technicalSnapshots)[0] || null;
+  const scopedTechs = bySite(technicalSnapshots);
+  const latestMobileTech = scopedTechs.find((t) => t.strategy === 'mobile') || null;
+  const latestDesktopTech = scopedTechs.find((t) => t.strategy === 'desktop') || null;
+  const latestTech = latestMobileTech || latestDesktopTech || scopedTechs[0] || null;
   const scopedKeywords = bySite(trackedKeywords);
   const scopedRecs = bySite(seoRecommendations);
 
@@ -123,11 +126,31 @@ export function SeoReportsView({
           strategy: latestTech.strategy,
           performanceScore: latestTech.performanceScore,
           seoScore: latestTech.seoScore,
-          lcpMs: latestTech.lcpMs,
-          cls: latestTech.cls,
-          inpMs: latestTech.inpMs,
+          lcpMs: latestTech.lcpMs > 0 ? latestTech.lcpMs : null,
+          cls: latestTech.cls > 0 ? latestTech.cls : null,
+          inpMs: latestTech.inpMs > 0 ? latestTech.inpMs : null,
         }
       : { status: 'Not Measured' },
+    technicalPerformanceByDevice: {
+      mobile: latestMobileTech
+        ? {
+            performanceScore: latestMobileTech.performanceScore,
+            seoScore: latestMobileTech.seoScore,
+            lcpMs: latestMobileTech.lcpMs > 0 ? latestMobileTech.lcpMs : null,
+            cls: latestMobileTech.cls > 0 ? latestMobileTech.cls : null,
+            inpMs: latestMobileTech.inpMs > 0 ? latestMobileTech.inpMs : null,
+          }
+        : null,
+      desktop: latestDesktopTech
+        ? {
+            performanceScore: latestDesktopTech.performanceScore,
+            seoScore: latestDesktopTech.seoScore,
+            lcpMs: latestDesktopTech.lcpMs > 0 ? latestDesktopTech.lcpMs : null,
+            cls: latestDesktopTech.cls > 0 ? latestDesktopTech.cls : null,
+            inpMs: latestDesktopTech.inpMs > 0 ? latestDesktopTech.inpMs : null,
+          }
+        : null,
+    },
     openRecommendationsCount: scopedRecs.filter((r) => r.status === 'open').length,
     recommendations: scopedRecs.slice(0, 15).map((r) => ({
       priority: r.priority,
@@ -185,12 +208,24 @@ export function SeoReportsView({
         latestGa4 ? latestGa4.propertyId : 'Connect GA4 OAuth',
       ],
       [
-        'Technical SEO',
+        'Technical SEO (Mobile)',
         'PageSpeed / LCP / CLS',
-        latestTech
-          ? `${latestTech.performanceScore}/100 | ${(latestTech.lcpMs / 1000).toFixed(2)}s | ${latestTech.cls}`
+        latestMobileTech
+          ? `${latestMobileTech.performanceScore}/100 | ${
+              latestMobileTech.lcpMs > 0 ? `${(latestMobileTech.lcpMs / 1000).toFixed(2)}s` : 'N/A'
+            } | ${latestMobileTech.cls > 0 ? latestMobileTech.cls : 'N/A'}`
           : 'Not Checked',
-        latestTech ? latestTech.strategy : 'Run PageSpeed Audit',
+        latestMobileTech ? 'mobile' : 'Run Mobile PageSpeed Audit',
+      ],
+      [
+        'Technical SEO (Desktop)',
+        'PageSpeed / LCP / CLS',
+        latestDesktopTech
+          ? `${latestDesktopTech.performanceScore}/100 | ${
+              latestDesktopTech.lcpMs > 0 ? `${(latestDesktopTech.lcpMs / 1000).toFixed(2)}s` : 'N/A'
+            } | ${latestDesktopTech.cls > 0 ? latestDesktopTech.cls : 'N/A'}`
+          : 'Not Checked',
+        latestDesktopTech ? 'desktop' : 'Run Desktop PageSpeed Audit',
       ],
     ];
     scopedKeywords.forEach((kw) => {
@@ -316,13 +351,24 @@ export function SeoReportsView({
           </div>
 
           <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800">
-            <div className="text-xs text-slate-500">PageSpeed / CWV Score</div>
+            <div className="text-xs text-slate-500">
+              PageSpeed / CWV Score{' '}
+              {latestTech
+                ? `(${latestTech.strategy === 'mobile' ? 'Mobile' : 'Desktop'})`
+                : ''}
+            </div>
             <div className="mt-1 font-mono text-2xl font-bold tabular-nums">
               {latestTech ? `${latestTech.performanceScore}/100` : '—'}
             </div>
             <div className="mt-1 text-[11px] text-slate-500">
               {latestTech
-                ? `LCP ${(latestTech.lcpMs / 1000).toFixed(2)}s · CLS ${latestTech.cls}`
+                ? `${
+                    latestTech.lcpMs > 0 ? `LCP ${(latestTech.lcpMs / 1000).toFixed(2)}s` : 'LCP N/A'
+                  } · ${latestTech.cls > 0 ? `CLS ${latestTech.cls}` : 'CLS N/A'}${
+                    latestMobileTech && latestDesktopTech
+                      ? ` · Desktop ${latestDesktopTech.performanceScore}/100`
+                      : ''
+                  }`
                 : 'Run Technical SEO Audit'}
             </div>
           </div>

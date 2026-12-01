@@ -15,10 +15,12 @@ import {
   runGeminiAvailabilityDiagnostic,
 } from './geminiDiagnostic.ts';
 import {
+  FirestoreRestError,
   fsCreateDoc,
   fsDeleteDoc,
   fsGetDoc,
   fsQueryByOwner,
+  fsQueryByOwnerPaginated,
   fsUpdateDoc,
   fsWriteSyncLog,
   getFirebaseConfig,
@@ -29,14 +31,18 @@ import { decryptSecrets, encryptSecrets, hasDedicatedEncryptionKey } from './cry
 import {
   crawlEntireSite,
   inspectPageRaw,
+  inspectRobotsAndSitemap,
   validatePublicHttpUrl,
 } from './crawler.ts';
 import {
   PSI_CACHE_TTL_MS,
   PageSpeedApiError,
+  computeStoredSnapshotMetricAvailability,
   fetchPageSpeedWithCache,
+  formatRobotsAndSitemapStatus,
   getPageSpeedKeyConfig,
   getPsiQuotaStatus,
+  isRobotsOrSitemapStatusIncomplete,
   normalizePsiUrl,
 } from './pagespeed.ts';
 import {
@@ -63,7 +69,14 @@ function createRateLimiter(limit: number, windowMs: number, scope = 'default') {
     const now = Date.now();
     const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
     if (recent.length >= limit) {
-      res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+      const oldestRecent = recent[0] || now;
+      const retryAfterSeconds = Math.max(1, Math.ceil((oldestRecent + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: 'Too many requests. Please wait a moment and try again.',
+        code: 'APP_RATE_LIMITED',
+        retryAfterSeconds,
+      });
       return;
     }
     recent.push(now);
@@ -113,6 +126,7 @@ export interface OptimizeOnPageInput {
 }
 
 export const OPTIMIZE_ENDPOINT_DEADLINE_MS = 51_000;
+export const PAGESPEED_ENDPOINT_DEADLINE_MS = 110_000;
 
 function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -496,6 +510,10 @@ Rules:
 
 export interface CreateAppOptions {
   optimizeEndpointDeadlineMs?: number;
+  pagespeedEndpointDeadlineMs?: number;
+  pagespeedForceRefreshCooldownMs?: number;
+  pagespeedFetchFn?: typeof fetch;
+  pagespeedRobotsFn?: typeof inspectRobotsAndSitemap;
 }
 
 export function createApp(appOptions: CreateAppOptions = {}) {
@@ -505,6 +523,10 @@ export function createApp(appOptions: CreateAppOptions = {}) {
   const optimizeEndpointDeadlineMs = Math.max(
     50,
     appOptions.optimizeEndpointDeadlineMs ?? OPTIMIZE_ENDPOINT_DEADLINE_MS
+  );
+  const pagespeedEndpointDeadlineMs = Math.max(
+    50,
+    appOptions.pagespeedEndpointDeadlineMs ?? PAGESPEED_ENDPOINT_DEADLINE_MS
   );
   const aiLimiter = createRateLimiter(25, 60_000, 'ai');
   const optimizeInFlight = new Set<string>();
@@ -543,6 +565,8 @@ export function createApp(appOptions: CreateAppOptions = {}) {
         pageSpeedKeySource: psiKeyCfg.source,
         pageSpeedQuotaExhausted: psiQuota.quotaExhausted,
         pageSpeedQuotaRetryAfter: psiQuota.retryAfter,
+        pageSpeedRateLimited: psiQuota.rateLimited,
+        pageSpeedRateLimitRetryAfter: psiQuota.rateLimitRetryAfter,
         serpApiConfigured: Boolean(process.env.SERP_API_KEY),
       },
       keywordProviders: getKeywordProvidersStatus().map((p) => ({
@@ -2679,143 +2703,404 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
   // ---------------------------------------------------------------------------
   // 10. Phase 7: Google PageSpeed Insights v5 + Technical Monitor
   // ---------------------------------------------------------------------------
-  app.post('/api/pagespeed/analyze', requireFirebaseAuth, aiLimiter, async (req, res) => {
-    try {
-      const { websiteId, url, strategy = 'mobile' } = req.body as {
-        websiteId?: string;
-        url?: string;
-        strategy?: 'mobile' | 'desktop';
-      };
-      if (!websiteId || !url) {
-        res.status(400).json({ error: 'websiteId and url are required.' });
+  interface PagespeedRequestDeadlineState {
+    correlationId: string;
+    startedAt: number;
+    deadlineAt: number;
+    deadlineController: AbortController;
+    timedOut: boolean;
+  }
+
+  const pagespeedDeadlineMiddleware: express.RequestHandler = (_req, res, next) => {
+    const correlationId = crypto.randomUUID().slice(0, 8);
+    const startedAt = Date.now();
+    const deadlineAt = startedAt + pagespeedEndpointDeadlineMs;
+    const deadlineController = new AbortController();
+    const state: PagespeedRequestDeadlineState = {
+      correlationId,
+      startedAt,
+      deadlineAt,
+      deadlineController,
+      timedOut: false,
+    };
+    res.locals.pagespeedDeadline = state;
+
+    const origStatus = res.status.bind(res);
+    const origJson = res.json.bind(res);
+    const origSend = res.send.bind(res);
+    res.status = ((code: number) => (res.headersSent ? res : origStatus(code))) as typeof res.status;
+    res.json = ((body?: unknown) => (res.headersSent ? res : origJson(body))) as typeof res.json;
+    res.send = ((body?: unknown) => (res.headersSent ? res : origSend(body))) as typeof res.send;
+
+    const deadlineTimer = setTimeout(() => {
+      state.timedOut = true;
+      deadlineController.abort(
+        new DOMException('Overall PageSpeed endpoint deadline exceeded', 'TimeoutError')
+      );
+      if (!res.headersSent && !res.writableEnded) {
+        console.warn(
+          '[PageSpeedRoute]',
+          JSON.stringify({
+            correlationId,
+            endpoint: '/api/pagespeed/analyze',
+            status: 504,
+            stage: 'endpoint_deadline',
+            totalDurationMs: Date.now() - startedAt,
+          })
+        );
+        origStatus(504);
+        origJson({
+          error:
+            'PageSpeed Insights audit exceeded the overall request deadline (504). Existing saved snapshots remain intact — please try again shortly.',
+          code: 'PAGESPEED_API_ERROR',
+          errorCategory: 'timeout',
+          correlationId,
+          stage: 'endpoint_deadline',
+        });
+      }
+    }, pagespeedEndpointDeadlineMs);
+
+    const cleanup = () => {
+      clearTimeout(deadlineTimer);
+      if (!res.writableEnded && !deadlineController.signal.aborted) {
+        deadlineController.abort(new DOMException('Client disconnected', 'AbortError'));
+      }
+    };
+
+    res.once('finish', () => clearTimeout(deadlineTimer));
+    res.once('close', cleanup);
+    next();
+  };
+
+  app.post(
+    '/api/pagespeed/analyze',
+    pagespeedDeadlineMiddleware,
+    requireFirebaseAuth,
+    aiLimiter,
+    async (req, res) => {
+      const state = res.locals.pagespeedDeadline as PagespeedRequestDeadlineState;
+      if (state.timedOut || state.deadlineController.signal.aborted || res.headersSent) {
         return;
       }
+      const correlationId = state.correlationId;
 
-      const parsedUrl = await validatePublicHttpUrl(url);
-      const normalizedUrl = normalizePsiUrl(parsedUrl);
-      const cleanStrategy = strategy === 'desktop' ? 'desktop' : 'mobile';
-      const auth = req.firebaseAuth!;
-      const keyCfg = getPageSpeedKeyConfig();
-
-      // 1. Check persisted Firestore technicalSnapshots for a <24h match on the same URL + device
       try {
-        const existingDocs = await fsQueryByOwner<{
+        const {
+          websiteId,
+          url,
+          strategy = 'mobile',
+          forceRefresh = false,
+        } = (req.body || {}) as {
           websiteId?: string;
           url?: string;
-          strategy?: string;
-          createdAt?: string;
-          performanceScore?: number;
-          seoScore?: number;
-          accessibilityScore?: number;
-          bestPracticesScore?: number;
-          lcpMs?: number;
-          cls?: number;
-          inpMs?: number;
-          fcpMs?: number;
-          ttfbMs?: number;
-          robotsStatus?: string;
-          sitemapStatus?: string;
-          opportunities?: Array<{ title: string; savings: string; description: string }>;
-        }>(auth.idToken, 'technicalSnapshots', auth.uid, 100);
+          strategy?: 'mobile' | 'desktop';
+          forceRefresh?: boolean;
+        };
 
-        const nowMs = Date.now();
-        const recentMatch = existingDocs
-          .filter((doc) => {
-            if (doc.websiteId !== websiteId || doc.strategy !== cleanStrategy || !doc.url) {
-              return false;
-            }
-            try {
-              const docNormalized = normalizePsiUrl(new URL(doc.url));
-              if (docNormalized !== normalizedUrl) return false;
-            } catch {
-              return false;
-            }
-            const createdMs = doc.createdAt ? Date.parse(doc.createdAt) : 0;
-            return createdMs > 0 && nowMs - createdMs < PSI_CACHE_TTL_MS;
-          })
-          .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))[0];
+        const cleanWebsiteId = typeof websiteId === 'string' ? websiteId.trim() : '';
+        const cleanUrl = typeof url === 'string' ? url.trim() : '';
+        if (!cleanWebsiteId || !cleanUrl || cleanUrl.length > 500) {
+          res.status(400).json({ error: 'websiteId and a valid url (max 500 chars) are required.', correlationId });
+          return;
+        }
+        if (!/^[a-zA-Z0-9_-]{2,128}$/.test(cleanWebsiteId)) {
+          res.status(400).json({ error: 'Invalid websiteId format.', correlationId });
+          return;
+        }
+        if (strategy !== undefined && strategy !== 'mobile' && strategy !== 'desktop') {
+          res.status(400).json({ error: 'strategy must be either "mobile" or "desktop".', correlationId });
+          return;
+        }
 
-        if (recentMatch) {
-          const createdMs = Date.parse(recentMatch.createdAt || '');
-          res.json({
-            ...recentMatch,
-            cached: true,
-            cachedAt: recentMatch.createdAt,
-            cacheExpiresAt: new Date(createdMs + PSI_CACHE_TTL_MS).toISOString(),
-            keySource: keyCfg.source,
+        let parsedUrl: URL;
+        try {
+          parsedUrl = await raceWithAbort(
+            validatePublicHttpUrl(cleanUrl),
+            state.deadlineController.signal
+          );
+        } catch (urlErr) {
+          if (state.deadlineController.signal.aborted) {
+            throw urlErr;
+          }
+          res.status(400).json({
+            error: urlErr instanceof Error ? urlErr.message : 'Invalid public URL.',
+            correlationId,
           });
           return;
         }
-      } catch (cacheLookupErr) {
-        console.warn(
-          'Non-fatal Firestore 24h PageSpeed cache check error:',
-          cacheLookupErr instanceof Error ? cacheLookupErr.message : cacheLookupErr
-        );
-      }
 
-      // 2. Fetch via in-memory 24h cache + in-flight deduplication + quota circuit breaker
-      const psiResult = await fetchPageSpeedWithCache(parsedUrl, cleanStrategy);
-      const {
-        metrics,
-        cached,
-        cachedAt,
-        cacheExpiresAt,
-        durationMs,
-        upstreamStatus,
-        attempts,
-        timeoutMs,
-      } = psiResult;
+        const normalizedUrl = normalizePsiUrl(parsedUrl);
+        const cleanStrategy = strategy === 'desktop' ? 'desktop' : 'mobile';
+        const isForceRefresh = forceRefresh === true;
+        const auth = req.firebaseAuth!;
+        const keyCfg = getPageSpeedKeyConfig();
 
-      const techId = makeDocId('tech');
-      const snapshotPayload = {
-        ownerId: auth.uid,
-        websiteId,
-        ...metrics,
-      };
+        // 0. Server-side website ownership verification before reading caches or calling Google PSI
+        let ownedSite: { ownerId?: string; domain?: string; url?: string } | null = null;
+        try {
+          ownedSite = await raceWithAbort(
+            fsGetDoc<{ ownerId?: string; domain?: string; url?: string }>(
+              auth.idToken,
+              'websites',
+              cleanWebsiteId,
+              state.deadlineController.signal
+            ),
+            state.deadlineController.signal
+          );
+        } catch (siteErr) {
+          if (state.deadlineController.signal.aborted) {
+            throw siteErr;
+          }
+          if (siteErr instanceof FirestoreRestError && siteErr.status === 403) {
+            res.status(403).json({
+              error: 'You do not have permission to access or audit this website.',
+              code: 'FORBIDDEN_WEBSITE',
+              correlationId,
+            });
+            return;
+          }
+          throw siteErr;
+        }
 
-      await fsCreateDoc(auth.idToken, 'technicalSnapshots', techId, snapshotPayload, ['createdAt']);
-      if (!cached) {
-        await fsWriteSyncLog(auth, {
-          websiteId,
-          channel: 'pagespeed',
-          action: `PageSpeed ${cleanStrategy} audit`,
-          status: metrics.performanceScore >= 75 ? 'success' : 'warning',
-          detail: `${parsedUrl.hostname} (${cleanStrategy}): Perf ${metrics.performanceScore}, SEO ${metrics.seoScore}, LCP ${(metrics.lcpMs / 1000).toFixed(2)}s, CLS ${metrics.cls} (${Math.round(durationMs / 100) / 10}s).`,
+        if (!ownedSite) {
+          res.status(404).json({
+            error: 'Website not found for the authenticated account.',
+            code: 'WEBSITE_NOT_FOUND',
+            correlationId,
+          });
+          return;
+        }
+        if (ownedSite.ownerId && ownedSite.ownerId !== auth.uid) {
+          res.status(403).json({
+            error: 'Cross-tenant website access denied.',
+            code: 'FORBIDDEN_WEBSITE',
+            correlationId,
+          });
+          return;
+        }
+
+        // 1. Paginated owner-scoped Firestore lookup (>100 docs supported without composite indexes)
+        let lastMeasuredMs = 0;
+        try {
+          const existingDocs = await raceWithAbort(
+            fsQueryByOwnerPaginated<{
+              ownerId?: string;
+              websiteId?: string;
+              url?: string;
+              strategy?: string;
+              createdAt?: string;
+              performanceScore?: number;
+              seoScore?: number;
+              accessibilityScore?: number;
+              bestPracticesScore?: number;
+              lcpMs?: number;
+              cls?: number;
+              inpMs?: number;
+              fcpMs?: number;
+              ttfbMs?: number;
+              robotsStatus?: string;
+              sitemapStatus?: string;
+              opportunities?: Array<{ title: string; savings: string; description: string }>;
+            }>(auth.idToken, 'technicalSnapshots', auth.uid, {
+              pageSize: 200,
+              maxPages: 10,
+              signal: state.deadlineController.signal,
+            }),
+            state.deadlineController.signal
+          );
+
+          const nowMs = Date.now();
+          const matchingDocs = existingDocs
+            .filter((doc) => {
+              if (doc.ownerId && doc.ownerId !== auth.uid) return false;
+              if (doc.websiteId !== cleanWebsiteId || doc.strategy !== cleanStrategy || !doc.url) {
+                return false;
+              }
+              try {
+                const docNormalized = normalizePsiUrl(new URL(doc.url));
+                return docNormalized === normalizedUrl;
+              } catch {
+                return false;
+              }
+            })
+            .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+          const latestDoc = matchingDocs[0];
+          const latestCreatedMs = latestDoc?.createdAt ? Date.parse(latestDoc.createdAt) : 0;
+          if (Number.isFinite(latestCreatedMs) && latestCreatedMs > 0) {
+            lastMeasuredMs = latestCreatedMs;
+          }
+
+          if (!isForceRefresh && latestDoc && latestCreatedMs > 0 && nowMs - latestCreatedMs < PSI_CACHE_TTL_MS) {
+            let robotsStatus = latestDoc.robotsStatus || 'Checked';
+            let sitemapStatus = latestDoc.sitemapStatus || 'Checked';
+            let crawlChecksIncomplete = isRobotsOrSitemapStatusIncomplete(robotsStatus, sitemapStatus);
+
+            if (crawlChecksIncomplete && state.deadlineAt - Date.now() > 4000) {
+              const robotsImpl = appOptions.pagespeedRobotsFn ?? inspectRobotsAndSitemap;
+              let robotsCacheTimer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const refreshed = await Promise.race([
+                  robotsImpl(parsedUrl).catch(() => null),
+                  new Promise<null>((resolve) => {
+                    robotsCacheTimer = setTimeout(() => resolve(null), 3500);
+                  }),
+                ]).finally(() => {
+                  if (robotsCacheTimer !== undefined) {
+                    clearTimeout(robotsCacheTimer);
+                    robotsCacheTimer = undefined;
+                  }
+                });
+                if (refreshed) {
+                  const formatted = formatRobotsAndSitemapStatus(refreshed);
+                  robotsStatus = formatted.robotsStatus;
+                  sitemapStatus = formatted.sitemapStatus;
+                  crawlChecksIncomplete = formatted.crawlChecksIncomplete;
+                }
+              } catch {
+                // keep incomplete status
+              }
+            }
+
+            if (state.timedOut || state.deadlineController.signal.aborted || res.headersSent) {
+              return;
+            }
+
+            res.json({
+              ...latestDoc,
+              robotsStatus,
+              sitemapStatus,
+              crawlChecksIncomplete,
+              metricAvailability: computeStoredSnapshotMetricAvailability(latestDoc),
+              cached: true,
+              cacheSource: 'firestore',
+              cachedAt: latestDoc.createdAt,
+              measuredAt: latestDoc.createdAt,
+              retrievedAt: new Date(nowMs).toISOString(),
+              cacheExpiresAt: new Date(latestCreatedMs + PSI_CACHE_TTL_MS).toISOString(),
+              keySource: keyCfg.source,
+              forceRefreshed: false,
+              correlationId,
+            });
+            return;
+          }
+        } catch (cacheLookupErr) {
+          if (state.deadlineController.signal.aborted) {
+            throw cacheLookupErr;
+          }
+          console.warn(
+            'Non-fatal Firestore 24h PageSpeed cache check error:',
+            cacheLookupErr instanceof Error ? cacheLookupErr.message : cacheLookupErr
+          );
+        }
+
+        // 2. Fetch via tenant/website/URL/device-isolated 24h memory cache + deduplicated in-flight + single persistence
+        const psiResult = await fetchPageSpeedWithCache(parsedUrl, cleanStrategy, {
+          ownerId: auth.uid,
+          websiteId: cleanWebsiteId,
+          forceRefresh: isForceRefresh,
+          lastMeasuredMs,
+          forceRefreshCooldownMs: appOptions.pagespeedForceRefreshCooldownMs,
+          deadlineAt: state.deadlineAt,
+          signal: state.deadlineController.signal,
+          fetchFn: appOptions.pagespeedFetchFn,
+          robotsFn: appOptions.pagespeedRobotsFn,
+          persistFn: async ({ metrics, durationMs, measuredAt }) => {
+            const techId = makeDocId('tech');
+            const snapshotPayload = {
+              ownerId: auth.uid,
+              websiteId: cleanWebsiteId,
+              ...metrics,
+            };
+            await fsCreateDoc(auth.idToken, 'technicalSnapshots', techId, snapshotPayload, ['createdAt']);
+            await fsWriteSyncLog(auth, {
+              websiteId: cleanWebsiteId,
+              channel: 'pagespeed',
+              action: isForceRefresh
+                ? `PageSpeed ${cleanStrategy} force re-audit`
+                : `PageSpeed ${cleanStrategy} audit`,
+              status: metrics.performanceScore >= 75 ? 'success' : 'warning',
+              detail: `${parsedUrl.hostname} (${cleanStrategy}): Perf ${metrics.performanceScore}, SEO ${metrics.seoScore}, LCP ${metrics.lcpMs > 0 ? `${(metrics.lcpMs / 1000).toFixed(2)}s` : 'N/A'}, CLS ${metrics.cls} (${Math.round(durationMs / 100) / 10}s).`,
+            });
+            return { id: techId, measuredAt };
+          },
         });
-      }
 
-      res.json({
-        id: techId,
-        ...snapshotPayload,
-        cached,
-        cachedAt,
-        cacheExpiresAt,
-        keySource: psiResult.keySource,
-        durationMs,
-        upstreamStatus,
-        attempts,
-        timeoutMs,
-      });
-    } catch (err) {
-      if (err instanceof PageSpeedApiError) {
-        res.status(err.status).json({
-          error: err.message,
-          code: err.code,
-          quotaExceeded: err.quotaExceeded,
-          consumerProject: err.consumerProject,
-          keySource: err.keySource,
-          retryAfter: err.retryAfter,
-          upstreamStatus: err.upstreamStatus,
-          durationMs: err.durationMs,
-          attempts: err.attempts,
-          timeoutMs: err.timeoutMs,
+        if (state.timedOut || state.deadlineController.signal.aborted || res.headersSent) {
+          return;
+        }
+
+        const snapshotId = psiResult.snapshotId || makeDocId('tech');
+        res.json({
+          id: snapshotId,
+          ownerId: auth.uid,
+          websiteId: cleanWebsiteId,
+          ...psiResult.metrics,
+          createdAt: psiResult.measuredAt,
+          cached: psiResult.cached,
+          cacheSource: psiResult.cacheSource,
+          cachedAt: psiResult.cachedAt,
+          measuredAt: psiResult.measuredAt,
+          retrievedAt: psiResult.retrievedAt,
+          cacheExpiresAt: psiResult.cacheExpiresAt,
+          keySource: psiResult.keySource,
+          durationMs: psiResult.durationMs,
+          upstreamStatus: psiResult.upstreamStatus,
+          attempts: psiResult.attempts,
+          timeoutMs: psiResult.timeoutMs,
+          crawlChecksIncomplete: psiResult.crawlChecksIncomplete,
+          metricAvailability: psiResult.metricAvailability,
+          fieldMetrics: psiResult.fieldMetrics,
+          forceRefreshed: psiResult.forceRefreshed,
+          correlationId,
         });
-        return;
+      } catch (err) {
+        if (state.timedOut || res.headersSent) {
+          return;
+        }
+        const isDeadlineAbort =
+          state.deadlineController.signal.aborted ||
+          (err instanceof PageSpeedApiError && err.stage === 'endpoint_deadline');
+
+        if (isDeadlineAbort && !(err instanceof PageSpeedApiError)) {
+          res.status(504).json({
+            error:
+              'PageSpeed Insights audit exceeded the overall request deadline (504). Existing saved snapshots remain intact — please try again shortly.',
+            code: 'PAGESPEED_API_ERROR',
+            errorCategory: 'timeout',
+            stage: 'endpoint_deadline',
+            correlationId,
+          });
+          return;
+        }
+
+        if (err instanceof PageSpeedApiError) {
+          if (err.retryAfterSeconds) {
+            res.setHeader('Retry-After', String(err.retryAfterSeconds));
+          }
+          res.status(err.status).json({
+            error: err.message,
+            code: err.code,
+            errorCategory: err.errorCategory,
+            quotaExceeded: err.quotaExceeded,
+            consumerProject: err.consumerProject,
+            keySource: err.keySource,
+            retryAfter: err.retryAfter,
+            retryAfterSeconds: err.retryAfterSeconds,
+            upstreamStatus: err.upstreamStatus,
+            durationMs: err.durationMs,
+            attempts: err.attempts,
+            timeoutMs: err.timeoutMs,
+            stage: isDeadlineAbort ? 'endpoint_deadline' : err.stage || 'pagespeed',
+            correlationId,
+          });
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'PageSpeed analysis failed.';
+        res.status(500).json({ error: msg, correlationId });
       }
-      const msg = err instanceof Error ? err.message : 'PageSpeed analysis failed.';
-      res.status(500).json({ error: msg });
     }
-  });
+  );
 
   // ---------------------------------------------------------------------------
   // 13. Google Analytics 4 Live OAuth Integration (/api/ga4/*)
