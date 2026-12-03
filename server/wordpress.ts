@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { safePublicFetch, validatePublicHttpUrl } from './crawler.ts';
+import type { WritableOptimizationFieldKey } from '../src/types/index.ts';
 
 export type DetectedSeoPlugin = 'rank_math' | 'yoast' | 'none';
 export type WpEntityType = 'product' | 'category' | 'page' | 'post';
@@ -26,6 +27,14 @@ export interface ImportedWpEntity {
   seoPlugin: DetectedSeoPlugin;
   imagesCount: number;
   missingAltCount: number;
+}
+
+export interface RemoteEntitySnapshot {
+  remoteId: number;
+  entityType: WpEntityType;
+  url: string;
+  values: Partial<Record<WritableOptimizationFieldKey, string>>;
+  known: Record<WritableOptimizationFieldKey, boolean>;
 }
 
 function basicAuthHeader(user: string, pass: string): string {
@@ -371,12 +380,284 @@ export async function importWordPressCatalog(params: {
   return { entities, warnings };
 }
 
+function extractRemoteSeoFieldKnowledge(
+  raw: Record<string, unknown>,
+  seoPlugin: DetectedSeoPlugin
+): {
+  seoTitle: string;
+  seoDescription: string;
+  focusKeyword: string;
+  seoKnown: boolean;
+} {
+  if (seoPlugin !== 'rank_math' && seoPlugin !== 'yoast') {
+    return { seoTitle: '', seoDescription: '', focusKeyword: '', seoKnown: false };
+  }
+  const hasMetaObj = Boolean(raw.meta && typeof raw.meta === 'object');
+  const hasMetaDataArr = Array.isArray(raw.meta_data);
+  const yoastJson = raw.yoast_head_json as Record<string, unknown> | undefined;
+  const seoKnown = hasMetaObj || hasMetaDataArr || Boolean(yoastJson);
+  const extracted = extractSeoMeta(raw, seoPlugin);
+  return {
+    seoTitle: extracted.seoTitle,
+    seoDescription: extracted.seoDescription,
+    focusKeyword: extracted.focusKeyword,
+    seoKnown,
+  };
+}
+
+export async function fetchRemoteEntitySnapshot(params: {
+  siteUrl: string;
+  secrets: WpSecrets;
+  seoPlugin: DetectedSeoPlugin;
+  entityType: WpEntityType;
+  remoteId: number;
+  expectedTargetUrl?: string;
+}): Promise<RemoteEntitySnapshot> {
+  const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
+  const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
+
+  let raw: Record<string, unknown> | null = null;
+  let entityUrl = '';
+
+  if (params.entityType === 'product' || params.entityType === 'category') {
+    if (!wcConsumerKey || !wcConsumerSecret) {
+      throw new Error('WooCommerce Consumer Key and Secret are required to verify the live entity.');
+    }
+    const wcAuth = basicAuthHeader(wcConsumerKey, wcConsumerSecret);
+    const endpoint =
+      params.entityType === 'product'
+        ? `/wp-json/wc/v3/products/${params.remoteId}`
+        : `/wp-json/wc/v3/products/categories/${params.remoteId}`;
+    const res = await wpFetchJson(parsedUrl, endpoint, wcAuth);
+    if (res.status < 200 || res.status >= 300 || !res.data || typeof res.data !== 'object') {
+      throw new Error(
+        `Unable to verify live WooCommerce ${params.entityType} #${params.remoteId} (HTTP ${res.status}).`
+      );
+    }
+    raw = res.data as Record<string, unknown>;
+    if (Number(raw.id) !== params.remoteId) {
+      throw new Error(
+        `Remote WooCommerce entity ID mismatch (expected #${params.remoteId}, received #${String(raw.id)}).`
+      );
+    }
+    entityUrl =
+      params.entityType === 'product'
+        ? String(raw.permalink || `${parsedUrl.origin}/?p=${params.remoteId}`)
+        : `${parsedUrl.origin}/product-category/${String(raw.slug || params.remoteId)}/`;
+  } else {
+    if (!wpUsername || !wpAppPassword) {
+      throw new Error('WordPress Application Password credentials are required to verify the live entity.');
+    }
+    const wpAuth = basicAuthHeader(wpUsername, wpAppPassword);
+    const wpRoute = params.entityType === 'post' ? 'posts' : 'pages';
+    let res = await wpFetchJson(parsedUrl, `/wp-json/wp/v2/${wpRoute}/${params.remoteId}?context=edit`, wpAuth);
+    if (res.status === 401 || res.status === 403) {
+      res = await wpFetchJson(parsedUrl, `/wp-json/wp/v2/${wpRoute}/${params.remoteId}`, wpAuth);
+    }
+    if (res.status < 200 || res.status >= 300 || !res.data || typeof res.data !== 'object') {
+      throw new Error(
+        `Unable to verify live WordPress ${params.entityType} #${params.remoteId} (HTTP ${res.status}).`
+      );
+    }
+    raw = res.data as Record<string, unknown>;
+    if (Number(raw.id) !== params.remoteId) {
+      throw new Error(
+        `Remote WordPress entity ID mismatch (expected #${params.remoteId}, received #${String(raw.id)}).`
+      );
+    }
+    entityUrl = String(raw.link || `${parsedUrl.origin}/?p=${params.remoteId}`);
+  }
+
+  // Verify entity belongs to connected host (and matches targetUrl path when provided)
+  try {
+    const remoteHost = new URL(entityUrl).hostname.toLowerCase();
+    const expectedHost = parsedUrl.hostname.toLowerCase();
+    if (remoteHost !== expectedHost) {
+      throw new Error(
+        `Remote entity host (${remoteHost}) does not match connected site (${expectedHost}).`
+      );
+    }
+    if (params.expectedTargetUrl) {
+      const targetParsed = new URL(params.expectedTargetUrl);
+      if (targetParsed.hostname.toLowerCase() !== expectedHost) {
+        throw new Error(
+          `Draft target URL host (${targetParsed.hostname}) does not match connected site (${expectedHost}).`
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('does not match connected site')) {
+      throw err;
+    }
+  }
+
+  if (params.entityType === 'product') {
+    const seo = extractRemoteSeoFieldKnowledge(raw, params.seoPlugin);
+    return {
+      remoteId: params.remoteId,
+      entityType: params.entityType,
+      url: entityUrl,
+      values: {
+        title: typeof raw.name === 'string' ? raw.name.slice(0, 300) : '',
+        description:
+          typeof raw.description === 'string' ? raw.description.trim().slice(0, 25000) : '',
+        shortDescription:
+          typeof raw.short_description === 'string'
+            ? raw.short_description.trim().slice(0, 5000)
+            : '',
+        ...(seo.seoKnown
+          ? {
+              seoTitle: seo.seoTitle,
+              seoDescription: seo.seoDescription,
+              focusKeyword: seo.focusKeyword,
+            }
+          : {}),
+      },
+      known: {
+        title: typeof raw.name === 'string',
+        description: typeof raw.description === 'string',
+        shortDescription: typeof raw.short_description === 'string',
+        seoTitle: seo.seoKnown,
+        seoDescription: seo.seoKnown,
+        focusKeyword: seo.seoKnown,
+      },
+    };
+  }
+
+  if (params.entityType === 'category') {
+    return {
+      remoteId: params.remoteId,
+      entityType: params.entityType,
+      url: entityUrl,
+      values: {
+        title: typeof raw.name === 'string' ? raw.name.slice(0, 300) : '',
+        description:
+          typeof raw.description === 'string' ? raw.description.trim().slice(0, 25000) : '',
+      },
+      known: {
+        title: typeof raw.name === 'string',
+        description: typeof raw.description === 'string',
+        shortDescription: false,
+        seoTitle: false,
+        seoDescription: false,
+        focusKeyword: false,
+      },
+    };
+  }
+
+  const titleObj = raw.title as { raw?: string; rendered?: string } | undefined;
+  const contentObj = raw.content as { raw?: string; rendered?: string } | undefined;
+  const excerptObj = raw.excerpt as { raw?: string; rendered?: string } | undefined;
+  const seo = extractRemoteSeoFieldKnowledge(raw, params.seoPlugin);
+
+  const hasTitle = Boolean(titleObj && (typeof titleObj.raw === 'string' || typeof titleObj.rendered === 'string'));
+  const hasDesc = Boolean(
+    contentObj && (typeof contentObj.raw === 'string' || typeof contentObj.rendered === 'string')
+  );
+  const hasExcerpt = Boolean(
+    excerptObj && (typeof excerptObj.raw === 'string' || typeof excerptObj.rendered === 'string')
+  );
+
+  return {
+    remoteId: params.remoteId,
+    entityType: params.entityType,
+    url: entityUrl,
+    values: {
+      title: String(titleObj?.raw ?? titleObj?.rendered ?? '')
+        .replace(/<[^>]+>/g, '')
+        .slice(0, 300),
+      description: String(contentObj?.raw ?? contentObj?.rendered ?? '')
+        .trim()
+        .slice(0, 25000),
+      shortDescription: String(excerptObj?.raw ?? excerptObj?.rendered ?? '')
+        .trim()
+        .slice(0, 5000),
+      ...(seo.seoKnown
+        ? {
+            seoTitle: seo.seoTitle,
+            seoDescription: seo.seoDescription,
+            focusKeyword: seo.focusKeyword,
+          }
+        : {}),
+    },
+    known: {
+      title: hasTitle,
+      description: hasDesc,
+      shortDescription: hasExcerpt,
+      seoTitle: seo.seoKnown,
+      seoDescription: seo.seoKnown,
+      focusKeyword: seo.seoKnown,
+    },
+  };
+}
+
+function verifyRemoteResponseEnvelope(
+  data: unknown,
+  remoteId: number,
+  entityLabel: string
+): Record<string, unknown> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`Unexpected empty or malformed response from ${entityLabel} #${remoteId}.`);
+  }
+  const raw = data as Record<string, unknown>;
+  if (Number(raw.id) !== remoteId) {
+    throw new Error(
+      `${entityLabel} response ID mismatch (expected #${remoteId}, received #${String(raw.id)}).`
+    );
+  }
+  return raw;
+}
+
+function verifySeoMetaPersisted(params: {
+  raw: Record<string, unknown>;
+  isWooCommerce: boolean;
+  metaEntries: Array<{ key: string; value: string }>;
+  seoPlugin: DetectedSeoPlugin;
+}) {
+  const { raw, isWooCommerce, metaEntries, seoPlugin } = params;
+  if (metaEntries.length === 0) return;
+
+  if (isWooCommerce) {
+    if (!Array.isArray(raw.meta_data)) {
+      throw new Error(
+        `WooCommerce response omitted meta_data; ${seoPlugin} SEO metadata writes cannot be verified.`
+      );
+    }
+    for (const entry of metaEntries) {
+      const matched = (raw.meta_data as Array<{ key?: unknown; value?: unknown }>).find(
+        (m) => m?.key === entry.key
+      );
+      if (!matched || String(matched.value ?? '') !== entry.value) {
+        throw new Error(
+          `SEO plugin metadata "${entry.key}" (${seoPlugin}) was not persisted by WooCommerce REST API.`
+        );
+      }
+    }
+    return;
+  }
+
+  if (!raw.meta || typeof raw.meta !== 'object' || Array.isArray(raw.meta)) {
+    throw new Error(
+      `WordPress REST response omitted registered meta fields; ${seoPlugin} SEO metadata writes cannot be verified.`
+    );
+  }
+  const metaObj = raw.meta as Record<string, unknown>;
+  for (const entry of metaEntries) {
+    if (!(entry.key in metaObj) || String(metaObj[entry.key] ?? '') !== entry.value) {
+      throw new Error(
+        `SEO plugin metadata "${entry.key}" (${seoPlugin}) is not registered for WordPress REST writes or failed to persist.`
+      );
+    }
+  }
+}
+
 export async function pushChangeToWordPress(params: {
   siteUrl: string;
   secrets: WpSecrets;
   seoPlugin: DetectedSeoPlugin;
   entityType: WpEntityType;
   remoteId: number;
+  allowEmptyFields?: WritableOptimizationFieldKey[];
   draft: {
     title?: string;
     description?: string;
@@ -385,26 +666,57 @@ export async function pushChangeToWordPress(params: {
     seoDescription?: string;
     focusKeyword?: string;
   };
-}): Promise<{ updated: boolean; detail: string }> {
+}): Promise<{ updated: boolean; detail: string; updatedKeys: WritableOptimizationFieldKey[] }> {
   const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
   const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
+  const allowEmpty = new Set<WritableOptimizationFieldKey>(params.allowEmptyFields || []);
+  const canSendVal = (field: WritableOptimizationFieldKey, val: string | undefined): val is string => {
+    if (val === undefined) return false;
+    return val.trim().length > 0 || allowEmpty.has(field);
+  };
 
+  const requestedSeoMetaFields = (['seoTitle', 'seoDescription', 'focusKeyword'] as const).some(
+    (f) => params.draft[f] !== undefined
+  );
+  if (
+    requestedSeoMetaFields &&
+    (params.entityType === 'category' ||
+      (params.seoPlugin !== 'rank_math' && params.seoPlugin !== 'yoast'))
+  ) {
+    throw new Error(
+      `Unsupported SEO plugin metadata write for ${params.entityType} (detected plugin: ${params.seoPlugin}).`
+    );
+  }
+
+  const updatedKeys: WritableOptimizationFieldKey[] = [];
   const metaEntries: Array<{ key: string; value: string }> = [];
-  if (params.seoPlugin === 'rank_math') {
-    if (params.draft.seoTitle !== undefined) metaEntries.push({ key: 'rank_math_title', value: params.draft.seoTitle });
-    if (params.draft.seoDescription !== undefined) {
-      metaEntries.push({ key: 'rank_math_description', value: params.draft.seoDescription });
-    }
-    if (params.draft.focusKeyword !== undefined) {
-      metaEntries.push({ key: 'rank_math_focus_keyword', value: params.draft.focusKeyword });
-    }
-  } else if (params.seoPlugin === 'yoast') {
-    if (params.draft.seoTitle !== undefined) metaEntries.push({ key: '_yoast_wpseo_title', value: params.draft.seoTitle });
-    if (params.draft.seoDescription !== undefined) {
-      metaEntries.push({ key: '_yoast_wpseo_metadesc', value: params.draft.seoDescription });
-    }
-    if (params.draft.focusKeyword !== undefined) {
-      metaEntries.push({ key: '_yoast_wpseo_focuskw', value: params.draft.focusKeyword });
+  if (params.entityType !== 'category') {
+    if (params.seoPlugin === 'rank_math') {
+      if (canSendVal('seoTitle', params.draft.seoTitle)) {
+        metaEntries.push({ key: 'rank_math_title', value: params.draft.seoTitle });
+        updatedKeys.push('seoTitle');
+      }
+      if (canSendVal('seoDescription', params.draft.seoDescription)) {
+        metaEntries.push({ key: 'rank_math_description', value: params.draft.seoDescription });
+        updatedKeys.push('seoDescription');
+      }
+      if (canSendVal('focusKeyword', params.draft.focusKeyword)) {
+        metaEntries.push({ key: 'rank_math_focus_keyword', value: params.draft.focusKeyword });
+        updatedKeys.push('focusKeyword');
+      }
+    } else if (params.seoPlugin === 'yoast') {
+      if (canSendVal('seoTitle', params.draft.seoTitle)) {
+        metaEntries.push({ key: '_yoast_wpseo_title', value: params.draft.seoTitle });
+        updatedKeys.push('seoTitle');
+      }
+      if (canSendVal('seoDescription', params.draft.seoDescription)) {
+        metaEntries.push({ key: '_yoast_wpseo_metadesc', value: params.draft.seoDescription });
+        updatedKeys.push('seoDescription');
+      }
+      if (canSendVal('focusKeyword', params.draft.focusKeyword)) {
+        metaEntries.push({ key: '_yoast_wpseo_focuskw', value: params.draft.focusKeyword });
+        updatedKeys.push('focusKeyword');
+      }
     }
   }
 
@@ -415,12 +727,23 @@ export async function pushChangeToWordPress(params: {
     const wcAuth = basicAuthHeader(wcConsumerKey, wcConsumerSecret);
     if (params.entityType === 'product') {
       const payload: Record<string, unknown> = {};
-      if (params.draft.title) payload.name = params.draft.title;
-      if (params.draft.description !== undefined) payload.description = params.draft.description;
-      if (params.draft.shortDescription !== undefined) {
+      if (canSendVal('title', params.draft.title)) {
+        payload.name = params.draft.title;
+        updatedKeys.push('title');
+      }
+      if (canSendVal('description', params.draft.description)) {
+        payload.description = params.draft.description;
+        updatedKeys.push('description');
+      }
+      if (canSendVal('shortDescription', params.draft.shortDescription)) {
         payload.short_description = params.draft.shortDescription;
+        updatedKeys.push('shortDescription');
       }
       if (metaEntries.length > 0) payload.meta_data = metaEntries;
+
+      if (Object.keys(payload).length === 0) {
+        throw new Error('No eligible non-empty writable fields remain to push to WooCommerce.');
+      }
 
       const res = await wpFetchJson(
         parsedUrl,
@@ -431,14 +754,42 @@ export async function pushChangeToWordPress(params: {
       if (res.status < 200 || res.status >= 300) {
         throw new Error(`WooCommerce product update failed (HTTP ${res.status}): ${res.rawText.slice(0, 220)}`);
       }
+      const raw = verifyRemoteResponseEnvelope(res.data, params.remoteId, 'WooCommerce product');
+      if (
+        updatedKeys.includes('title') &&
+        !allowEmpty.has('title') &&
+        typeof raw.name === 'string' &&
+        !raw.name.trim()
+      ) {
+        throw new Error('WooCommerce product response returned an empty name after update.');
+      }
+      verifySeoMetaPersisted({
+        raw,
+        isWooCommerce: true,
+        metaEntries,
+        seoPlugin: params.seoPlugin,
+      });
+
       return {
         updated: true,
-        detail: `Updated WooCommerce product #${params.remoteId}${metaEntries.length ? ` with ${params.seoPlugin} SEO meta` : ''}.`,
+        updatedKeys,
+        detail: `Updated WooCommerce product #${params.remoteId} (${updatedKeys.join(', ')})${
+          metaEntries.length ? ` with ${params.seoPlugin} SEO meta` : ''
+        }.`,
       };
     } else {
       const payload: Record<string, unknown> = {};
-      if (params.draft.title) payload.name = params.draft.title;
-      if (params.draft.description !== undefined) payload.description = params.draft.description;
+      if (canSendVal('title', params.draft.title)) {
+        payload.name = params.draft.title;
+        updatedKeys.push('title');
+      }
+      if (canSendVal('description', params.draft.description)) {
+        payload.description = params.draft.description;
+        updatedKeys.push('description');
+      }
+      if (Object.keys(payload).length === 0) {
+        throw new Error('No eligible non-empty writable fields remain to push to WooCommerce category.');
+      }
       const res = await wpFetchJson(
         parsedUrl,
         `/wp-json/wc/v3/products/categories/${params.remoteId}`,
@@ -448,9 +799,11 @@ export async function pushChangeToWordPress(params: {
       if (res.status < 200 || res.status >= 300) {
         throw new Error(`WooCommerce category update failed (HTTP ${res.status}): ${res.rawText.slice(0, 200)}`);
       }
+      verifyRemoteResponseEnvelope(res.data, params.remoteId, 'WooCommerce category');
       return {
         updated: true,
-        detail: `Updated WooCommerce category #${params.remoteId}.`,
+        updatedKeys,
+        detail: `Updated WooCommerce category #${params.remoteId} (${updatedKeys.join(', ')}).`,
       };
     }
   }
@@ -462,11 +815,24 @@ export async function pushChangeToWordPress(params: {
   const wpAuth = basicAuthHeader(wpUsername, wpAppPassword);
   const wpRoute = params.entityType === 'post' ? 'posts' : 'pages';
   const payload: Record<string, unknown> = {};
-  if (params.draft.title) payload.title = params.draft.title;
-  if (params.draft.description !== undefined) payload.content = params.draft.description;
-  if (params.draft.shortDescription !== undefined) payload.excerpt = params.draft.shortDescription;
+  if (canSendVal('title', params.draft.title)) {
+    payload.title = params.draft.title;
+    updatedKeys.push('title');
+  }
+  if (canSendVal('description', params.draft.description)) {
+    payload.content = params.draft.description;
+    updatedKeys.push('description');
+  }
+  if (canSendVal('shortDescription', params.draft.shortDescription)) {
+    payload.excerpt = params.draft.shortDescription;
+    updatedKeys.push('shortDescription');
+  }
   if (metaEntries.length > 0) {
     payload.meta = Object.fromEntries(metaEntries.map((m) => [m.key, m.value]));
+  }
+
+  if (Object.keys(payload).length === 0) {
+    throw new Error(`No eligible non-empty writable fields remain to push to WordPress ${params.entityType}.`);
   }
 
   const res = await wpFetchJson(
@@ -479,8 +845,23 @@ export async function pushChangeToWordPress(params: {
     throw new Error(`WordPress ${params.entityType} update failed (HTTP ${res.status}): ${res.rawText.slice(0, 220)}`);
   }
 
+  const raw = verifyRemoteResponseEnvelope(
+    res.data,
+    params.remoteId,
+    `WordPress ${params.entityType}`
+  );
+  verifySeoMetaPersisted({
+    raw,
+    isWooCommerce: false,
+    metaEntries,
+    seoPlugin: params.seoPlugin,
+  });
+
   return {
     updated: true,
-    detail: `Updated WordPress ${params.entityType} #${params.remoteId}${metaEntries.length ? ` (attempted ${params.seoPlugin} meta fields)` : ''}.`,
+    updatedKeys,
+    detail: `Updated WordPress ${params.entityType} #${params.remoteId} (${updatedKeys.join(', ')})${
+      metaEntries.length ? ` with ${params.seoPlugin} SEO meta` : ''
+    }.`,
   };
 }

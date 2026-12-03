@@ -5,6 +5,7 @@ import {
   doc,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -13,13 +14,17 @@ import {
 } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
+import { DEFAULT_FIELD_APPROVALS } from '../lib/onpageSeo';
 import {
   AiSeoRecommendation,
   AnalyticsSnapshot,
+  FieldDecision,
   GscSnapshot,
   KeywordAssignment,
   KeywordProject,
   OptimizationDraftFields,
+  OptimizationFieldKey,
+  OriginalValueSource,
   RecommendationStatus,
   SeoAudit,
   SeoOptimization,
@@ -30,6 +35,7 @@ import {
   Website,
   WpConnection,
   WpEntity,
+  WritableOptimizationFieldKey,
 } from '../types';
 
 function makeId(prefix: string): string {
@@ -318,14 +324,16 @@ export function useWorkspaceData() {
       targetUrl: string;
       targetKeyword?: string;
       originalSnapshot: OptimizationDraftFields & { focusKeyword?: string };
+      originalSnapshotSources?: Partial<Record<WritableOptimizationFieldKey, OriginalValueSource>>;
       optimizedDraft: OptimizationDraftFields;
       internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
       faqSchemaJson?: string;
       aiNotes?: string;
+      fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
     }): Promise<string> => {
       const uid = ensureWriteAllowed();
       const id = makeId('opt');
-      const payload = {
+      const payload: Record<string, unknown> = {
         ownerId: uid,
         websiteId: input.websiteId,
         entityId: (input.entityId || '').slice(0, 128),
@@ -339,9 +347,14 @@ export function useWorkspaceData() {
         internalLinksSuggested: (input.internalLinksSuggested || []).slice(0, 10),
         faqSchemaJson: (input.faqSchemaJson || '').slice(0, 12000),
         aiNotes: (input.aiNotes || '').slice(0, 2000),
+        fieldApprovals: input.fieldApprovals || { ...DEFAULT_FIELD_APPROVALS },
+        approvalRevision: 1,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
+      if (input.originalSnapshotSources) {
+        payload.originalSnapshotSources = input.originalSnapshotSources;
+      }
 
       try {
         await setDoc(doc(db, 'seoOptimizations', id), payload);
@@ -362,22 +375,77 @@ export function useWorkspaceData() {
         targetKeyword?: string;
         faqSchemaJson?: string;
         aiNotes?: string;
+        fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
+        expectedApprovalRevision?: number;
       }
-    ) => {
+    ): Promise<{ approvalRevision: number }> => {
       ensureWriteAllowed();
-      const clean: Record<string, unknown> = {};
-      if (updates.status !== undefined) clean.status = updates.status;
-      if (updates.optimizedDraft !== undefined) clean.optimizedDraft = updates.optimizedDraft;
-      if (updates.targetKeyword !== undefined) clean.targetKeyword = updates.targetKeyword.slice(0, 200);
-      if (updates.faqSchemaJson !== undefined) clean.faqSchemaJson = updates.faqSchemaJson.slice(0, 12000);
-      if (updates.aiNotes !== undefined) clean.aiNotes = updates.aiNotes.slice(0, 2000);
+      const ref = doc(db, 'seoOptimizations', id);
 
       try {
-        await updateDoc(doc(db, 'seoOptimizations', id), {
-          ...clean,
-          updatedAt: serverTimestamp(),
+        const nextRev = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            throw new Error('Optimization record no longer exists.');
+          }
+          const existing = snap.data() as {
+            status?: string;
+            approvalRevision?: number;
+          };
+          if (
+            existing.status !== 'pending_review' &&
+            existing.status !== 'approved' &&
+            existing.status !== 'rejected'
+          ) {
+            throw new Error(
+              `This draft can no longer be edited (current status: ${existing.status || 'unknown'}).`
+            );
+          }
+          if (
+            updates.expectedApprovalRevision !== undefined &&
+            existing.approvalRevision !== updates.expectedApprovalRevision
+          ) {
+            throw new Error(
+              'This draft was updated elsewhere or concurrently. Restored the latest saved state — please review before saving again.'
+            );
+          }
+
+          const currentRev =
+            typeof existing.approvalRevision === 'number' && Number.isInteger(existing.approvalRevision)
+              ? existing.approvalRevision
+              : 0;
+          const nextRevision = currentRev + 1;
+
+          const clean: Record<string, unknown> = {
+            approvalRevision: nextRevision,
+          };
+          if (updates.status !== undefined) clean.status = updates.status;
+          if (updates.optimizedDraft !== undefined) clean.optimizedDraft = updates.optimizedDraft;
+          if (updates.targetKeyword !== undefined) {
+            clean.targetKeyword = updates.targetKeyword.slice(0, 200);
+          }
+          if (updates.faqSchemaJson !== undefined) {
+            clean.faqSchemaJson = updates.faqSchemaJson.slice(0, 12000);
+          }
+          if (updates.aiNotes !== undefined) clean.aiNotes = updates.aiNotes.slice(0, 2000);
+          if (updates.fieldApprovals !== undefined) clean.fieldApprovals = updates.fieldApprovals;
+
+          tx.update(ref, {
+            ...clean,
+            updatedAt: serverTimestamp(),
+          });
+          return nextRevision;
         });
+        return { approvalRevision: nextRev };
       } catch (err) {
+        if (
+          err instanceof Error &&
+          (err.message.includes('updated elsewhere') ||
+            err.message.includes('no longer') ||
+            err.message.includes('longer exists'))
+        ) {
+          throw err;
+        }
         handleFirestoreError(err, OperationType.UPDATE, `seoOptimizations/${id}`);
       }
     },

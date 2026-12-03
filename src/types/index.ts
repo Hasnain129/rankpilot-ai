@@ -334,6 +334,47 @@ export interface OptimizationDraftFields {
   imageAltSuggestions?: string[];
 }
 
+export type OptimizationFieldKey =
+  | 'title'
+  | 'focusKeyword'
+  | 'seoTitle'
+  | 'seoDescription'
+  | 'shortDescription'
+  | 'description'
+  | 'headings'
+  | 'imageAlt'
+  | 'internalLinks'
+  | 'faqSchema';
+
+export type WritableOptimizationFieldKey =
+  | 'title'
+  | 'focusKeyword'
+  | 'seoTitle'
+  | 'seoDescription'
+  | 'shortDescription'
+  | 'description';
+
+export type AdvisoryOptimizationFieldKey =
+  | 'headings'
+  | 'imageAlt'
+  | 'internalLinks'
+  | 'faqSchema';
+
+export type FieldDecision = 'pending' | 'approved' | 'rejected';
+
+export type OriginalValueSource =
+  | 'wp_entity_title'
+  | 'wp_entity_content'
+  | 'wp_entity_excerpt'
+  | 'rank_math_meta'
+  | 'yoast_meta'
+  | 'html_h1'
+  | 'html_title'
+  | 'html_meta_description'
+  | 'html_body_excerpt'
+  | 'known_empty'
+  | 'unavailable';
+
 export interface SeoOptimization {
   id: string;
   ownerId: string;
@@ -345,10 +386,15 @@ export interface SeoOptimization {
   targetKeyword?: string;
   status: 'pending_review' | 'approved' | 'rejected' | 'applied' | 'rolled_back';
   originalSnapshot: OptimizationDraftFields & { focusKeyword?: string };
+  originalSnapshotSources?: Partial<Record<WritableOptimizationFieldKey, OriginalValueSource>>;
   optimizedDraft: OptimizationDraftFields;
   internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
   faqSchemaJson?: string;
   aiNotes?: string;
+  fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
+  approvalRevision?: number;
+  appliedFields?: WritableOptimizationFieldKey[];
+  appliedSnapshot?: Partial<Record<WritableOptimizationFieldKey, string>>;
   verifiedScore?: number;
   appliedAt?: string;
   createdAt?: unknown;

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
+  AlertTriangle,
   CheckCheck,
   CheckCircle2,
   ChevronDown,
@@ -25,8 +25,30 @@ import { EmptyState, ErrorBanner, StatusText } from '../components/ui/DataState'
 import { useToast } from '../context/ToastContext';
 import { ApiRequestError, apiFetch } from '../lib/apiClient';
 import {
+  ADVISORY_OPTIMIZATION_FIELDS,
+  ALL_OPTIMIZATION_FIELDS,
+  DEFAULT_FIELD_APPROVALS,
+  FIELD_DISPLAY_LABELS,
+  computeApproveAllDecisions,
+  computeRejectAllDecisions,
+  deriveTopLevelDraftStatus,
+  formatOriginalSourceLabel,
+  getDraftFieldValue,
+  getEligibleWritableApplyFields,
+  hasFieldRecommendationContent,
+  hydrateFieldApprovals,
+  isFieldNoChangeRequired,
+  isFieldWritableForTarget,
+  isLegacyDraftWithoutFieldApprovals,
+  normalizeComparableUrl,
+  resetDecisionOnEdit,
+} from '../lib/onpageSeo';
+import {
   CrawledPageSummary,
+  FieldDecision,
   OptimizationDraftFields,
+  OptimizationFieldKey,
+  OriginalValueSource,
   SeoAudit,
   SeoOptimization,
   SiteCrawl,
@@ -34,6 +56,7 @@ import {
   Website,
   WpConnection,
   WpEntity,
+  WritableOptimizationFieldKey,
 } from '../types';
 import { WordPressView } from './WordPressView';
 
@@ -78,10 +101,12 @@ interface OptimizationCenterViewProps {
     targetUrl: string;
     targetKeyword?: string;
     originalSnapshot: OptimizationDraftFields & { focusKeyword?: string };
+    originalSnapshotSources?: Partial<Record<WritableOptimizationFieldKey, OriginalValueSource>>;
     optimizedDraft: OptimizationDraftFields;
     internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
     faqSchemaJson?: string;
     aiNotes?: string;
+    fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
   }) => Promise<string>;
   onUpdateOptimization: (
     id: string,
@@ -91,8 +116,10 @@ interface OptimizationCenterViewProps {
       targetKeyword?: string;
       faqSchemaJson?: string;
       aiNotes?: string;
+      fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
+      expectedApprovalRevision?: number;
     }
-  ) => Promise<void>;
+  ) => Promise<{ approvalRevision: number } | void>;
   onDeleteOptimization: (id: string) => Promise<void>;
   onSaveAudit: (
     websiteId: string,
@@ -102,31 +129,7 @@ interface OptimizationCenterViewProps {
 }
 
 type StatusFilter = 'all' | SeoOptimization['status'];
-
-type FieldKey =
-  | 'title'
-  | 'focusKeyword'
-  | 'seoTitle'
-  | 'seoDescription'
-  | 'shortDescription'
-  | 'description'
-  | 'headings'
-  | 'imageAlt'
-  | 'internalLinks';
-
-type FieldDecision = 'pending' | 'approved' | 'rejected';
-
-const DEFAULT_FIELD_DECISIONS: Record<FieldKey, FieldDecision> = {
-  title: 'pending',
-  focusKeyword: 'pending',
-  seoTitle: 'pending',
-  seoDescription: 'pending',
-  shortDescription: 'pending',
-  description: 'pending',
-  headings: 'pending',
-  imageAlt: 'pending',
-  internalLinks: 'pending',
-};
+type FieldKey = OptimizationFieldKey;
 
 function formatStatusLabel(status: SeoOptimization['status']): {
   label: string;
@@ -229,8 +232,10 @@ export function OptimizationCenterView({
   const [editDraft, setEditDraft] = useState<OptimizationDraftFields>({});
   const [editKeyword, setEditKeyword] = useState('');
   const [editFaqJson, setEditFaqJson] = useState('');
-  const [fieldDecisions, setFieldDecisions] =
-    useState<Record<FieldKey, FieldDecision>>(DEFAULT_FIELD_DECISIONS);
+  const [fieldDecisions, setFieldDecisions] = useState<Record<FieldKey, FieldDecision>>({
+    ...DEFAULT_FIELD_APPROVALS,
+  });
+  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
   const [showNotesAndSchema, setShowNotesAndSchema] = useState(false);
 
   const [savingEdits, setSavingEdits] = useState(false);
@@ -238,6 +243,36 @@ export function OptimizationCenterView({
   const [rollingBack, setRollingBack] = useState(false);
   const [rechecking, setRechecking] = useState(false);
   const [confirmApplyOpen, setConfirmApplyOpen] = useState(false);
+  const [wpLivePublishingEnabled, setWpLivePublishingEnabled] = useState(false);
+  const [reconciliationNotice, setReconciliationNotice] = useState<string | null>(null);
+
+  const generatorSectionRef = useRef<HTMLFormElement | null>(null);
+  const hydratedOptIdRef = useRef<string>('');
+  const hydratedRevisionRef = useRef<number | undefined>(undefined);
+  const hydratedStatusRef = useRef<SeoOptimization['status'] | undefined>(undefined);
+  const localDirtyRef = useRef(false);
+  const pendingMutationCountRef = useRef(0);
+  const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const confirmedStateRef = useRef<{
+    optId: string;
+    draft: OptimizationDraftFields;
+    keyword: string;
+    faqJson: string;
+    decisions: Record<FieldKey, FieldDecision>;
+    revision?: number;
+    status?: SeoOptimization['status'];
+  } | null>(null);
+  const latestReviewStateRef = useRef<{
+    draft: OptimizationDraftFields;
+    keyword: string;
+    faqJson: string;
+    decisions: Record<FieldKey, FieldDecision>;
+  }>({
+    draft: {},
+    keyword: '',
+    faqJson: '',
+    decisions: { ...DEFAULT_FIELD_APPROVALS },
+  });
 
   // Sync workspace state back up to App so switching sidebar views preserves selections
   useEffect(() => {
@@ -270,6 +305,23 @@ export function OptimizationCenterView({
     }
   }, [selectedWebsiteId, websites, targetWebsiteId]);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { capabilities?: { wpLivePublishingEnabled?: boolean } } | null) => {
+        if (active && data?.capabilities) {
+          setWpLivePublishingEnabled(data.capabilities.wpLivePublishingEnabled === true);
+        }
+      })
+      .catch(() => {
+        if (active) setWpLivePublishingEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const scopedWpEntities = useMemo(
     () => wpEntities.filter((e) => !targetWebsiteId || e.websiteId === targetWebsiteId),
     [wpEntities, targetWebsiteId]
@@ -288,17 +340,26 @@ export function OptimizationCenterView({
       remoteId: number;
       entityType: 'product' | 'category' | 'page' | 'post' | 'url';
       url: string;
+      displayLabel: string;
       title: string;
+      titleSource: OriginalValueSource;
       seoTitle?: string;
+      seoTitleSource?: OriginalValueSource;
       seoDescription?: string;
+      seoDescriptionSource?: OriginalValueSource;
       shortDescription?: string;
+      shortDescriptionSource?: OriginalValueSource;
       description?: string;
+      descriptionSource?: OriginalValueSource;
       focusKeyword?: string;
+      focusKeywordSource?: OriginalValueSource;
       missingAltCount?: number;
       crawlScore?: number;
     }> = [];
 
     scopedWpEntities.forEach((e) => {
+      const pluginSource: OriginalValueSource =
+        e.seoPlugin === 'yoast' ? 'yoast_meta' : 'rank_math_meta';
       opts.push({
         key: `wpe:${e.id}`,
         source: 'wp',
@@ -306,28 +367,43 @@ export function OptimizationCenterView({
         remoteId: e.remoteId,
         entityType: e.entityType,
         url: e.url,
+        displayLabel: e.title,
         title: e.title,
+        titleSource: e.title ? 'wp_entity_title' : 'known_empty',
         seoTitle: e.seoTitle,
+        seoTitleSource: e.seoTitle ? pluginSource : 'unavailable',
         seoDescription: e.seoDescription,
+        seoDescriptionSource: e.seoDescription ? pluginSource : 'unavailable',
         shortDescription: e.shortDescription,
+        shortDescriptionSource: e.shortDescription ? 'wp_entity_excerpt' : 'known_empty',
         description: e.description,
+        descriptionSource: e.description ? 'wp_entity_content' : 'known_empty',
         focusKeyword: e.focusKeyword,
+        focusKeywordSource: e.focusKeyword ? pluginSource : 'known_empty',
         missingAltCount: e.missingAltCount,
       });
     });
 
-    const seenUrls = new Set(opts.map((o) => o.url));
+    const seenUrls = new Set(opts.map((o) => normalizeComparableUrl(o.url)));
     scopedCrawlPages.forEach((p, idx) => {
-      if (seenUrls.has(p.url)) return;
+      if (seenUrls.has(normalizeComparableUrl(p.url))) return;
+      const h1Val = (p.h1 || '').trim();
+      const htmlTitleVal = (p.title || '').trim();
+      const metaDescVal = (p.metaDescription || '').trim();
       opts.push({
         key: `crawl:${idx}:${p.url}`,
         source: 'crawl',
         remoteId: 0,
         entityType: 'url',
         url: p.url,
-        title: p.title || p.url,
-        seoTitle: p.title,
-        seoDescription: p.metaDescription,
+        displayLabel: h1Val || htmlTitleVal || p.url,
+        // Page Title strictly maps to H1 (never duplicated from HTML <title>)
+        title: h1Val,
+        titleSource: h1Val ? 'html_h1' : 'known_empty',
+        seoTitle: htmlTitleVal,
+        seoTitleSource: htmlTitleVal ? 'html_title' : 'known_empty',
+        seoDescription: metaDescVal,
+        seoDescriptionSource: metaDescVal ? 'html_meta_description' : 'known_empty',
         missingAltCount: p.missingAltCount,
         crawlScore: p.score,
       });
@@ -366,7 +442,8 @@ export function OptimizationCenterView({
       setTargetKey(`wpe:${prefill.entityId}`);
       setCustomUrl('');
     } else if (prefill.targetUrl) {
-      const match = targetOptions.find((o) => o.url === prefill.targetUrl);
+      const normalizedPrefill = normalizeComparableUrl(prefill.targetUrl);
+      const match = targetOptions.find((o) => normalizeComparableUrl(o.url) === normalizedPrefill);
       if (match) {
         setTargetKey(match.key);
         setCustomUrl('');
@@ -431,8 +508,29 @@ export function OptimizationCenterView({
   );
 
   useEffect(() => {
-    if (!selectedOpt) return;
-    setEditDraft({
+    if (!selectedOpt) {
+      hydratedOptIdRef.current = '';
+      hydratedRevisionRef.current = undefined;
+      hydratedStatusRef.current = undefined;
+      confirmedStateRef.current = null;
+      return;
+    }
+
+    const isSwitchingDraft = hydratedOptIdRef.current !== selectedOpt.id;
+    const revChanged = hydratedRevisionRef.current !== selectedOpt.approvalRevision;
+    const statusChanged = hydratedStatusRef.current !== selectedOpt.status;
+
+    if (!isSwitchingDraft) {
+      if (pendingMutationCountRef.current > 0 || localDirtyRef.current) {
+        // Protect newer optimistic decisions and unsaved local edits from stale snapshot echoes
+        return;
+      }
+      if (!revChanged && !statusChanged) {
+        return;
+      }
+    }
+
+    const nextDraft: OptimizationDraftFields = {
       title: selectedOpt.optimizedDraft.title || '',
       seoTitle: selectedOpt.optimizedDraft.seoTitle || '',
       seoDescription: selectedOpt.optimizedDraft.seoDescription || '',
@@ -440,37 +538,153 @@ export function OptimizationCenterView({
       description: selectedOpt.optimizedDraft.description || '',
       headingSuggestions: selectedOpt.optimizedDraft.headingSuggestions || [],
       imageAltSuggestions: selectedOpt.optimizedDraft.imageAltSuggestions || [],
-    });
-    setEditKeyword(selectedOpt.targetKeyword || '');
-    setEditFaqJson(selectedOpt.faqSchemaJson || '');
-    const initialDecision: FieldDecision =
-      selectedOpt.status === 'approved' || selectedOpt.status === 'applied'
-        ? 'approved'
-        : selectedOpt.status === 'rejected'
-        ? 'rejected'
-        : 'pending';
-    setFieldDecisions({
-      title: initialDecision,
-      focusKeyword: initialDecision,
-      seoTitle: initialDecision,
-      seoDescription: initialDecision,
-      shortDescription: initialDecision,
-      description: initialDecision,
-      headings: initialDecision,
-      imageAlt: initialDecision,
-      internalLinks: initialDecision,
-    });
-    setLastActionFeedback(null);
+    };
+    const nextKeyword = selectedOpt.targetKeyword || '';
+    const nextFaqJson = selectedOpt.faqSchemaJson || '';
+    const nextDecisions = hydrateFieldApprovals(selectedOpt);
+
+    setEditDraft(nextDraft);
+    setEditKeyword(nextKeyword);
+    setEditFaqJson(nextFaqJson);
+    setFieldDecisions(nextDecisions);
+    setHasUnsavedEdits(false);
+    localDirtyRef.current = false;
+    if (isSwitchingDraft) {
+      setLastActionFeedback(null);
+      setActionError(null);
+    }
+
+    hydratedOptIdRef.current = selectedOpt.id;
+    hydratedRevisionRef.current = selectedOpt.approvalRevision;
+    hydratedStatusRef.current = selectedOpt.status;
+
+    latestReviewStateRef.current = {
+      draft: nextDraft,
+      keyword: nextKeyword,
+      faqJson: nextFaqJson,
+      decisions: nextDecisions,
+    };
+    confirmedStateRef.current = {
+      optId: selectedOpt.id,
+      draft: nextDraft,
+      keyword: nextKeyword,
+      faqJson: nextFaqJson,
+      decisions: nextDecisions,
+      revision: selectedOpt.approvalRevision,
+      status: selectedOpt.status,
+    };
   }, [selectedOpt]);
 
   const siteInventory = useMemo(() => {
     const inv: Array<{ title: string; url: string }> = [];
     scopedWpEntities.forEach((e) => inv.push({ title: e.title, url: e.url }));
     scopedCrawlPages.forEach((p) => {
-      if (!inv.some((i) => i.url === p.url)) inv.push({ title: p.title || p.url, url: p.url });
+      if (!inv.some((i) => i.url === p.url)) {
+        inv.push({ title: p.h1 || p.title || p.url, url: p.url });
+      }
     });
     return inv.slice(0, 12);
   }, [scopedWpEntities, scopedCrawlPages]);
+
+  const activeWpConn = selectedOpt
+    ? wpConnections.find((c) => c.websiteId === selectedOpt.websiteId && c.status === 'connected')
+    : undefined;
+  const activeSeoPlugin = activeWpConn?.seoPlugin || 'none';
+
+  const noChangeFieldSet = useMemo(() => {
+    const set = new Set<FieldKey>();
+    if (!selectedOpt) return set;
+    const sources = selectedOpt.originalSnapshotSources;
+    const orig = selectedOpt.originalSnapshot;
+    const pairs: Array<[WritableOptimizationFieldKey, string | undefined, string | undefined]> = [
+      ['title', orig.title, editDraft.title],
+      ['focusKeyword', orig.focusKeyword, editKeyword],
+      ['seoTitle', orig.seoTitle, editDraft.seoTitle],
+      ['seoDescription', orig.seoDescription, editDraft.seoDescription],
+      ['shortDescription', orig.shortDescription, editDraft.shortDescription],
+      ['description', orig.description, editDraft.description],
+    ];
+    for (const [key, origVal, recVal] of pairs) {
+      if (
+        isFieldNoChangeRequired({
+          field: key,
+          originalValue: origVal,
+          recommendedValue: recVal,
+          originalSource: sources?.[key],
+        })
+      ) {
+        set.add(key);
+      }
+    }
+    return set;
+  }, [selectedOpt, editDraft, editKeyword]);
+
+  const emptySuggestionFieldSet = useMemo(() => {
+    const set = new Set<FieldKey>();
+    if (!selectedOpt) return set;
+    for (const key of ALL_OPTIMIZATION_FIELDS) {
+      if (
+        !hasFieldRecommendationContent({
+          field: key,
+          draft: editDraft,
+          targetKeyword: editKeyword,
+          internalLinksSuggested: selectedOpt.internalLinksSuggested,
+          faqSchemaJson: editFaqJson,
+        })
+      ) {
+        set.add(key);
+      }
+    }
+    return set;
+  }, [selectedOpt, editDraft, editKeyword, editFaqJson]);
+
+  const eligibleWritableFields = useMemo(() => {
+    if (!selectedOpt) return [];
+    return getEligibleWritableApplyFields({
+      entityType: selectedOpt.entityType,
+      remoteId: selectedOpt.remoteId,
+      seoPlugin: activeSeoPlugin,
+      fieldApprovals: fieldDecisions,
+      originalSnapshot: selectedOpt.originalSnapshot,
+      originalSnapshotSources: selectedOpt.originalSnapshotSources,
+      optimizedDraft: editDraft,
+      targetKeyword: editKeyword,
+    });
+  }, [selectedOpt, activeSeoPlugin, fieldDecisions, editDraft, editKeyword]);
+
+  const isLegacyDraft = useMemo(
+    () => (selectedOpt ? isLegacyDraftWithoutFieldApprovals(selectedOpt) : false),
+    [selectedOpt]
+  );
+
+  const hasUnavailableOriginal = useMemo(() => {
+    if (!selectedOpt?.originalSnapshotSources) return false;
+    return Object.values(selectedOpt.originalSnapshotSources).some((s) => s === 'unavailable');
+  }, [selectedOpt]);
+
+  const fieldCounts = useMemo(() => {
+    let approved = 0;
+    let pending = 0;
+    let rejected = 0;
+    let noChange = 0;
+    let advisory = 0;
+    for (const key of ALL_OPTIMIZATION_FIELDS) {
+      const isNoChange = noChangeFieldSet.has(key);
+      if (isNoChange) noChange++;
+      const isAdvisory =
+        (ADVISORY_OPTIMIZATION_FIELDS as readonly string[]).includes(key) ||
+        (selectedOpt &&
+          selectedOpt.remoteId > 0 &&
+          !isFieldWritableForTarget(key, selectedOpt.entityType, activeSeoPlugin, selectedOpt.remoteId));
+      if (isAdvisory) advisory++;
+
+      const d = fieldDecisions[key];
+      if (d === 'approved' && !isNoChange) approved++;
+      else if (d === 'rejected') rejected++;
+      else if (!isNoChange) pending++;
+    }
+    return { approved, pending, rejected, noChange, advisory };
+  }, [fieldDecisions, noChangeFieldSet, selectedOpt, activeSeoPlugin]);
 
   if (websites.length === 0) {
     return (
@@ -508,6 +722,8 @@ export function OptimizationCenterView({
         internalLinksSuggested: Array<{ anchorText: string; targetUrl: string; reason: string }>;
         faqSchemaJson?: string;
         aiNotes?: string;
+        resolvedOriginals?: OptimizationDraftFields & { focusKeyword?: string };
+        originalSources?: Partial<Record<WritableOptimizationFieldKey, OriginalValueSource>>;
         correlationId?: string;
         meta?: { modelUsed?: string; correlationId?: string };
       }>('/api/ai/optimize', {
@@ -516,16 +732,33 @@ export function OptimizationCenterView({
         body: JSON.stringify({
           entityType: chosen?.entityType || 'url',
           targetUrl: resolvedUrl,
-          targetKeyword: targetKeyword.trim() || chosen?.focusKeyword || chosen?.title || '',
+          targetKeyword:
+            targetKeyword.trim() || chosen?.focusKeyword || chosen?.title || chosen?.seoTitle || '',
           currentTitle: chosen?.title || '',
+          currentTitleSource: chosen?.titleSource,
           currentDescription: chosen?.description || '',
+          currentDescriptionSource: chosen?.descriptionSource,
           currentShortDescription: chosen?.shortDescription || '',
+          currentShortDescriptionSource: chosen?.shortDescriptionSource,
           currentSeoTitle: chosen?.seoTitle || '',
+          currentSeoTitleSource: chosen?.seoTitleSource,
           currentSeoDescription: chosen?.seoDescription || '',
+          currentSeoDescriptionSource: chosen?.seoDescriptionSource,
+          currentFocusKeyword: chosen?.focusKeyword || '',
+          currentFocusKeywordSource: chosen?.focusKeywordSource,
           missingAltCount: chosen?.missingAltCount || 0,
           siteInventory,
         }),
       });
+
+      const fallbackSnapshot: OptimizationDraftFields & { focusKeyword?: string } = {
+        title: chosen?.title || '',
+        seoTitle: chosen?.seoTitle || '',
+        seoDescription: chosen?.seoDescription || '',
+        shortDescription: chosen?.shortDescription || '',
+        description: chosen?.description || '',
+        focusKeyword: chosen?.focusKeyword || '',
+      };
 
       const newId = await onCreateOptimization({
         websiteId: targetWebsiteId || websites[0].id,
@@ -534,29 +767,24 @@ export function OptimizationCenterView({
         entityType: chosen?.entityType || 'url',
         targetUrl: resolvedUrl,
         targetKeyword: data.focusKeyword || targetKeyword.trim() || chosen?.focusKeyword || '',
-        originalSnapshot: {
-          title: chosen?.title || '',
-          seoTitle: chosen?.seoTitle || '',
-          seoDescription: chosen?.seoDescription || '',
-          shortDescription: chosen?.shortDescription || '',
-          description: chosen?.description || '',
-          focusKeyword: chosen?.focusKeyword || '',
-        },
+        originalSnapshot: data.resolvedOriginals || fallbackSnapshot,
+        originalSnapshotSources: data.originalSources,
         optimizedDraft: data.optimizedDraft,
         internalLinksSuggested: data.internalLinksSuggested || [],
         faqSchemaJson: data.faqSchemaJson || '',
         aiNotes: data.aiNotes || '',
+        fieldApprovals: { ...DEFAULT_FIELD_APPROVALS },
       });
       setSelectedOptId(newId);
       setStatusFilter('all');
       setSearchQuery('');
       setLastActionFeedback({
-        message: 'New AI draft saved as Pending Review. Review changes before approving.',
+        message: 'New AI draft saved as Pending Review. Review and approve individual fields before syncing.',
         tone: 'info',
       });
       toast({
         title: 'SEO suggestions generated',
-        description: 'Review side-by-side changes and approve before syncing live.',
+        description: 'Review side-by-side changes and approve individual fields before syncing live.',
         variant: 'success',
       });
     } catch (err) {
@@ -583,187 +811,233 @@ export function OptimizationCenterView({
       selectedOpt.status === 'approved' ||
       selectedOpt.status === 'rejected');
 
-  const buildEffectivePayload = (decisionsOverride?: Record<FieldKey, FieldDecision>) => {
-    const activeDecisions = decisionsOverride || fieldDecisions;
-    if (!selectedOpt) {
-      return { draft: editDraft, keyword: editKeyword.trim() };
-    }
-    return {
-      keyword:
-        activeDecisions.focusKeyword === 'rejected'
-          ? selectedOpt.originalSnapshot.focusKeyword || ''
-          : editKeyword.trim(),
-      draft: {
-        ...editDraft,
-        title:
-          activeDecisions.title === 'rejected'
-            ? selectedOpt.originalSnapshot.title || ''
-            : editDraft.title || '',
-        seoTitle:
-          activeDecisions.seoTitle === 'rejected'
-            ? selectedOpt.originalSnapshot.seoTitle || ''
-            : editDraft.seoTitle || '',
-        seoDescription:
-          activeDecisions.seoDescription === 'rejected'
-            ? selectedOpt.originalSnapshot.seoDescription || ''
-            : editDraft.seoDescription || '',
-        shortDescription:
-          activeDecisions.shortDescription === 'rejected'
-            ? selectedOpt.originalSnapshot.shortDescription || ''
-            : editDraft.shortDescription || '',
-        description:
-          activeDecisions.description === 'rejected'
-            ? selectedOpt.originalSnapshot.description || ''
-            : editDraft.description || '',
-        headingSuggestions:
-          activeDecisions.headings === 'rejected' ? [] : editDraft.headingSuggestions || [],
-        imageAltSuggestions:
-          activeDecisions.imageAlt === 'rejected' ? [] : editDraft.imageAltSuggestions || [],
-      },
+  const restoreLastConfirmedState = (optId: string) => {
+    const confirmed = confirmedStateRef.current;
+    if (!confirmed || confirmed.optId !== optId) return;
+    setEditDraft(confirmed.draft);
+    setEditKeyword(confirmed.keyword);
+    setEditFaqJson(confirmed.faqJson);
+    setFieldDecisions(confirmed.decisions);
+    setHasUnsavedEdits(false);
+    localDirtyRef.current = false;
+    latestReviewStateRef.current = {
+      draft: confirmed.draft,
+      keyword: confirmed.keyword,
+      faqJson: confirmed.faqJson,
+      decisions: confirmed.decisions,
     };
   };
 
-  const handleFieldDecision = (field: FieldKey, decision: 'approved' | 'rejected') => {
-    setFieldDecisions((prev) => ({ ...prev, [field]: decision }));
-    if (decision === 'approved' && selectedOpt) {
-      if (field === 'title' && !editDraft.title) {
-        setEditDraft((d) => ({ ...d, title: selectedOpt.optimizedDraft.title || '' }));
-      } else if (field === 'focusKeyword' && !editKeyword) {
-        setEditKeyword(selectedOpt.targetKeyword || '');
-      } else if (field === 'seoTitle' && !editDraft.seoTitle) {
-        setEditDraft((d) => ({ ...d, seoTitle: selectedOpt.optimizedDraft.seoTitle || '' }));
-      } else if (field === 'seoDescription' && !editDraft.seoDescription) {
-        setEditDraft((d) => ({
-          ...d,
-          seoDescription: selectedOpt.optimizedDraft.seoDescription || '',
-        }));
-      } else if (field === 'shortDescription' && !editDraft.shortDescription) {
-        setEditDraft((d) => ({
-          ...d,
-          shortDescription: selectedOpt.optimizedDraft.shortDescription || '',
-        }));
-      } else if (field === 'description' && !editDraft.description) {
-        setEditDraft((d) => ({
-          ...d,
-          description: selectedOpt.optimizedDraft.description || '',
-        }));
-      }
-    }
-  };
-
-  const handleSaveEdits = async () => {
-    if (!selectedOpt || !canEditSelected) return;
+  const enqueueDraftPersistence = (params: {
+    optId: string;
+    nextDecisions: Record<FieldKey, FieldDecision>;
+    nextDraft: OptimizationDraftFields;
+    nextKeyword: string;
+    nextFaqJson: string;
+    feedbackMessage: string;
+    feedbackTone: 'success' | 'info' | 'warning';
+    toastTitle: string;
+  }) => {
+    pendingMutationCountRef.current += 1;
     setSavingEdits(true);
     setActionError(null);
-    try {
-      const effective = buildEffectivePayload();
-      await onUpdateOptimization(selectedOpt.id, {
-        optimizedDraft: effective.draft,
-        targetKeyword: effective.keyword,
-        faqSchemaJson: editFaqJson,
-      });
-      setLastActionFeedback({
-        message: `Draft edits saved at ${new Date().toLocaleTimeString()}.`,
-        tone: 'success',
-      });
-      toast({ title: 'Draft changes saved', variant: 'success' });
-    } catch (err) {
-      toast({
-        title: 'Save failed',
-        description: err instanceof Error ? err.message : 'Unable to save draft edits.',
-        variant: 'error',
-      });
-    } finally {
-      setSavingEdits(false);
-    }
+
+    const run = mutationQueueRef.current.then(async () => {
+      try {
+        const nextStatus = deriveTopLevelDraftStatus(params.nextDecisions, noChangeFieldSet);
+        const expectedRevision =
+          confirmedStateRef.current?.optId === params.optId
+            ? confirmedStateRef.current.revision
+            : undefined;
+
+        const res = await onUpdateOptimization(params.optId, {
+          status: nextStatus,
+          optimizedDraft: params.nextDraft,
+          targetKeyword: params.nextKeyword.trim(),
+          faqSchemaJson: params.nextFaqJson,
+          fieldApprovals: params.nextDecisions,
+          expectedApprovalRevision: expectedRevision,
+        });
+
+        const nextRevision =
+          res && typeof res.approvalRevision === 'number'
+            ? res.approvalRevision
+            : typeof expectedRevision === 'number'
+            ? expectedRevision + 1
+            : 1;
+
+        hydratedRevisionRef.current = nextRevision;
+        hydratedStatusRef.current = nextStatus;
+        confirmedStateRef.current = {
+          optId: params.optId,
+          draft: params.nextDraft,
+          keyword: params.nextKeyword,
+          faqJson: params.nextFaqJson,
+          decisions: params.nextDecisions,
+          revision: nextRevision,
+          status: nextStatus,
+        };
+        setHasUnsavedEdits(false);
+        localDirtyRef.current = false;
+        setLastActionFeedback({
+          message: params.feedbackMessage,
+          tone: params.feedbackTone,
+        });
+        toast({ title: params.toastTitle, variant: params.feedbackTone === 'warning' ? 'info' : 'success' });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to persist field approval changes.';
+        restoreLastConfirmedState(params.optId);
+        setActionError(`${msg} Last confirmed state restored.`);
+        toast({
+          title: 'Save failed — restored last confirmed state',
+          description: msg,
+          variant: 'error',
+        });
+      } finally {
+        pendingMutationCountRef.current = Math.max(0, pendingMutationCountRef.current - 1);
+        if (pendingMutationCountRef.current === 0) {
+          setSavingEdits(false);
+        }
+      }
+    });
+
+    mutationQueueRef.current = run.catch(() => {});
   };
 
-  const handleBulkDecision = async (mode: 'approve_all' | 'approve_selected' | 'reject_all') => {
-    if (!selectedOpt || !canEditSelected) return;
-    setSavingEdits(true);
-    setActionError(null);
-    try {
-      let nextDecisions: Record<FieldKey, FieldDecision>;
-      if (mode === 'approve_all') {
-        nextDecisions = {
-          title: 'approved',
-          focusKeyword: 'approved',
-          seoTitle: 'approved',
-          seoDescription: 'approved',
-          shortDescription: 'approved',
-          description: 'approved',
-          headings: 'approved',
-          imageAlt: 'approved',
-          internalLinks: 'approved',
-        };
-      } else if (mode === 'reject_all') {
-        nextDecisions = {
-          title: 'rejected',
-          focusKeyword: 'rejected',
-          seoTitle: 'rejected',
-          seoDescription: 'rejected',
-          shortDescription: 'rejected',
-          description: 'rejected',
-          headings: 'rejected',
-          imageAlt: 'rejected',
-          internalLinks: 'rejected',
-        };
-      } else {
-        nextDecisions = {
-          title: fieldDecisions.title === 'rejected' ? 'rejected' : 'approved',
-          focusKeyword: fieldDecisions.focusKeyword === 'rejected' ? 'rejected' : 'approved',
-          seoTitle: fieldDecisions.seoTitle === 'rejected' ? 'rejected' : 'approved',
-          seoDescription: fieldDecisions.seoDescription === 'rejected' ? 'rejected' : 'approved',
-          shortDescription:
-            fieldDecisions.shortDescription === 'rejected' ? 'rejected' : 'approved',
-          description: fieldDecisions.description === 'rejected' ? 'rejected' : 'approved',
-          headings: fieldDecisions.headings === 'rejected' ? 'rejected' : 'approved',
-          imageAlt: fieldDecisions.imageAlt === 'rejected' ? 'rejected' : 'approved',
-          internalLinks: fieldDecisions.internalLinks === 'rejected' ? 'rejected' : 'approved',
-        };
-      }
+  const handleEditableValueChange = (
+    field: FieldKey,
+    updater: (prev: { draft: OptimizationDraftFields; keyword: string; faqJson: string }) => {
+      draft: OptimizationDraftFields;
+      keyword: string;
+      faqJson: string;
+    }
+  ) => {
+    const prev = latestReviewStateRef.current;
+    const updatedValues = updater({
+      draft: prev.draft,
+      keyword: prev.keyword,
+      faqJson: prev.faqJson,
+    });
+    const nextDecisions = resetDecisionOnEdit(prev.decisions, field);
+    const invalidated = nextDecisions[field] !== prev.decisions[field];
 
+    latestReviewStateRef.current = {
+      draft: updatedValues.draft,
+      keyword: updatedValues.keyword,
+      faqJson: updatedValues.faqJson,
+      decisions: nextDecisions,
+    };
+
+    setEditDraft(updatedValues.draft);
+    setEditKeyword(updatedValues.keyword);
+    setEditFaqJson(updatedValues.faqJson);
+    if (invalidated) {
       setFieldDecisions(nextDecisions);
-      const nextStatus: 'approved' | 'rejected' = mode === 'reject_all' ? 'rejected' : 'approved';
-      const effective = buildEffectivePayload(nextDecisions);
-
-      await onUpdateOptimization(selectedOpt.id, {
-        status: nextStatus,
-        optimizedDraft: effective.draft,
-        targetKeyword: effective.keyword,
-        faqSchemaJson: editFaqJson,
-      });
-
-      const msg =
-        nextStatus === 'approved'
-          ? selectedOpt.remoteId > 0
-            ? 'Approved and ready to apply to WordPress / WooCommerce (not published yet).'
-            : 'Approved and saved to workspace.'
-          : 'All suggestions rejected. Live website remains unchanged.';
-
-      setLastActionFeedback({
-        message: msg,
-        tone: nextStatus === 'approved' ? 'success' : 'warning',
-      });
-      toast({
-        title:
-          mode === 'reject_all'
-            ? 'All suggestions rejected'
-            : mode === 'approve_all'
-            ? 'All suggestions approved'
-            : 'Selected suggestions approved',
-        description: msg,
-        variant: nextStatus === 'approved' ? 'success' : 'info',
-      });
-    } catch (err) {
-      toast({
-        title: 'Status update failed',
-        description: err instanceof Error ? err.message : 'Unable to update approval status.',
-        variant: 'error',
-      });
-    } finally {
-      setSavingEdits(false);
     }
+    setHasUnsavedEdits(true);
+    localDirtyRef.current = true;
+  };
+
+  const handleFieldDecision = (field: FieldKey, decision: FieldDecision) => {
+    if (!selectedOpt || !canEditSelected) return;
+    const prev = latestReviewStateRef.current;
+    const nextDecisions: Record<FieldKey, FieldDecision> = {
+      ...prev.decisions,
+      [field]: decision,
+    };
+
+    latestReviewStateRef.current = {
+      ...prev,
+      decisions: nextDecisions,
+    };
+    setFieldDecisions(nextDecisions);
+
+    const fieldLabel = FIELD_DISPLAY_LABELS[field];
+    const labelVerb =
+      decision === 'approved' ? 'Approved' : decision === 'rejected' ? 'Rejected' : 'Reset to Pending';
+
+    enqueueDraftPersistence({
+      optId: selectedOpt.id,
+      nextDecisions,
+      nextDraft: prev.draft,
+      nextKeyword: prev.keyword,
+      nextFaqJson: prev.faqJson,
+      feedbackMessage: `${fieldLabel}: ${labelVerb}. Persisted without modifying AI suggestions or live site.`,
+      feedbackTone: decision === 'approved' ? 'success' : decision === 'rejected' ? 'warning' : 'info',
+      toastTitle: `${fieldLabel} marked ${labelVerb}`,
+    });
+  };
+
+  const handleSaveFieldDecisions = () => {
+    if (!selectedOpt || !canEditSelected) return;
+    const current = latestReviewStateRef.current;
+    enqueueDraftPersistence({
+      optId: selectedOpt.id,
+      nextDecisions: current.decisions,
+      nextDraft: current.draft,
+      nextKeyword: current.keyword,
+      nextFaqJson: current.faqJson,
+      feedbackMessage: `Saved field edits and per-field decisions at ${new Date().toLocaleTimeString()} (Pending fields remain Pending).`,
+      feedbackTone: 'success',
+      toastTitle: 'Field decisions saved',
+    });
+  };
+
+  const handleBulkDecision = (mode: 'approve_all' | 'reject_all') => {
+    if (!selectedOpt || !canEditSelected) return;
+    const current = latestReviewStateRef.current;
+    const nextDecisions =
+      mode === 'approve_all'
+        ? computeApproveAllDecisions({
+            currentDecisions: current.decisions,
+            noChangeFields: noChangeFieldSet,
+            emptySuggestionFields: emptySuggestionFieldSet,
+          })
+        : computeRejectAllDecisions();
+
+    latestReviewStateRef.current = {
+      ...current,
+      decisions: nextDecisions,
+    };
+    setFieldDecisions(nextDecisions);
+
+    const msg =
+      mode === 'approve_all'
+        ? selectedOpt.remoteId > 0
+          ? 'Eligible changed fields approved (not published to live site yet). Unchanged fields excluded.'
+          : 'All eligible changed fields approved and saved to workspace.'
+        : 'All field suggestions marked Rejected. Original AI recommendations remain preserved.';
+
+    enqueueDraftPersistence({
+      optId: selectedOpt.id,
+      nextDecisions,
+      nextDraft: current.draft,
+      nextKeyword: current.keyword,
+      nextFaqJson: current.faqJson,
+      feedbackMessage: msg,
+      feedbackTone: mode === 'approve_all' ? 'success' : 'warning',
+      toastTitle:
+        mode === 'approve_all' ? 'Eligible changed fields approved' : 'All suggestions rejected',
+    });
+  };
+
+  const handleStartFreshDraftFromSelected = () => {
+    if (!selectedOpt) return;
+    setTargetWebsiteId(selectedOpt.websiteId);
+    const match = targetOptions.find(
+      (o) =>
+        (selectedOpt.entityId && o.entityId === selectedOpt.entityId) ||
+        normalizeComparableUrl(o.url) === normalizeComparableUrl(selectedOpt.targetUrl)
+    );
+    if (match) {
+      setTargetKey(match.key);
+      setCustomUrl('');
+    } else {
+      setTargetKey('custom');
+      setCustomUrl(selectedOpt.targetUrl);
+    }
+    setTargetKeyword(selectedOpt.targetKeyword || '');
+    generatorSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const handleApplyToWordPress = async () => {
@@ -772,22 +1046,33 @@ export function OptimizationCenterView({
     setApplyingLive(true);
     setActionError(null);
     setErrorAttempts([]);
+    setReconciliationNotice(null);
     try {
-      const data = await apiFetch<{ detail: string; verifiedScore?: number }>(
-        '/api/wordpress/apply',
-        {
-          method: 'POST',
-          body: JSON.stringify({ optimizationId: selectedOpt.id, recheckLive: true }),
-        }
-      );
+      const expectedApprovedValues: Partial<Record<WritableOptimizationFieldKey, string>> = {};
+      for (const item of eligibleWritableFields) {
+        expectedApprovedValues[item.field] = item.nextValue;
+      }
+      const data = await apiFetch<{
+        detail: string;
+        appliedFields?: WritableOptimizationFieldKey[];
+        verifiedScore?: number;
+      }>('/api/wordpress/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          optimizationId: selectedOpt.id,
+          expectedApprovalRevision: selectedOpt.approvalRevision,
+          expectedApprovedValues,
+          recheckLive: true,
+        }),
+      });
       setLastActionFeedback({
         message: data.verifiedScore
-          ? `Applied live. Verified SEO score: ${data.verifiedScore}/100.`
+          ? `Applied live (${(data.appliedFields || []).join(', ')}). Verified SEO score: ${data.verifiedScore}/100.`
           : data.detail,
         tone: 'success',
       });
       toast({
-        title: 'Applied to live site',
+        title: 'Applied approved fields to live site',
         description: data.verifiedScore
           ? `${data.detail} Live re-scan score: ${data.verifiedScore}/100.`
           : data.detail,
@@ -796,6 +1081,14 @@ export function OptimizationCenterView({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'WordPress update failed.';
       setActionError(msg);
+      if (
+        err instanceof ApiRequestError &&
+        (err.data?.reconciliationRequired === true ||
+          err.data?.code === 'RECONCILIATION_REQUIRED' ||
+          err.data?.code === 'PARTIAL_REMOTE_UPDATE_RECONCILIATION_REQUIRED')
+      ) {
+        setReconciliationNotice(msg);
+      }
       toast({ title: 'Live apply failed', description: msg, variant: 'error' });
     } finally {
       setApplyingLive(false);
@@ -806,23 +1099,35 @@ export function OptimizationCenterView({
     if (!selectedOpt || selectedOpt.status !== 'applied') return;
     setRollingBack(true);
     setActionError(null);
+    setReconciliationNotice(null);
     try {
-      const data = await apiFetch<{ detail: string }>('/api/wordpress/rollback', {
+      const data = await apiFetch<{
+        detail: string;
+        restoredFields?: WritableOptimizationFieldKey[];
+      }>('/api/wordpress/rollback', {
         method: 'POST',
         body: JSON.stringify({ optimizationId: selectedOpt.id }),
       });
       setLastActionFeedback({
-        message: `Rolled back to original snapshot. ${data.detail}`,
+        message: `Rolled back applied fields (${(data.restoredFields || []).join(', ')}). ${data.detail}`,
         tone: 'warning',
       });
       toast({
-        title: 'Rolled back to original snapshot',
+        title: 'Rolled back applied changes',
         description: data.detail,
         variant: 'info',
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Rollback failed.';
       setActionError(msg);
+      if (
+        err instanceof ApiRequestError &&
+        (err.data?.reconciliationRequired === true ||
+          err.data?.code === 'RECONCILIATION_REQUIRED' ||
+          err.data?.code === 'PARTIAL_REMOTE_ROLLBACK_RECONCILIATION_REQUIRED')
+      ) {
+        setReconciliationNotice(msg);
+      }
       toast({ title: 'Rollback failed', description: msg, variant: 'error' });
     } finally {
       setRollingBack(false);
@@ -856,11 +1161,6 @@ export function OptimizationCenterView({
     }
   };
 
-  const hasRejectedField = Object.values(fieldDecisions).some((d) => d === 'rejected');
-  const activeWpConn = selectedOpt
-    ? wpConnections.find((c) => c.websiteId === selectedOpt.websiteId && c.status === 'connected')
-    : undefined;
-
   const statusTabs: Array<{ key: StatusFilter; label: string; count: number }> = [
     { key: 'all', label: 'All', count: summaryStats.total },
     { key: 'pending_review', label: 'Pending', count: summaryStats.pending },
@@ -872,47 +1172,110 @@ export function OptimizationCenterView({
       : []),
   ];
 
+  const formatCurrentPlaceholder = (
+    raw: string | undefined,
+    source?: OriginalValueSource,
+    stripHtml = false
+  ): string => {
+    const val = stripHtml ? stripTagsPreview(raw) : (raw || '').trim();
+    if (val) return val;
+    if (source === 'unavailable') return 'Could not retrieve from page';
+    if (source === 'known_empty') return 'Not set (verified empty on page)';
+    return 'Not set';
+  };
+
   const comparisonFields = selectedOpt
     ? [
         {
           key: 'title' as FieldKey,
-          label: 'Page Title',
-          current: selectedOpt.originalSnapshot.title || 'Not set',
+          label: FIELD_DISPLAY_LABELS.title,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.title),
+          advisoryOnly:
+            selectedOpt.remoteId > 0 &&
+            !isFieldWritableForTarget('title', selectedOpt.entityType, activeSeoPlugin, selectedOpt.remoteId),
+          current: formatCurrentPlaceholder(
+            selectedOpt.originalSnapshot.title,
+            selectedOpt.originalSnapshotSources?.title
+          ),
           recommended: (
             <input
               type="text"
-              disabled={!canEditSelected || fieldDecisions.title === 'rejected'}
+              disabled={!canEditSelected}
               value={editDraft.title || ''}
-              onChange={(e) => setEditDraft((d) => ({ ...d, title: e.target.value }))}
+              onChange={(e) => {
+                const val = e.target.value;
+                handleEditableValueChange('title', (p) => ({
+                  ...p,
+                  draft: { ...p.draft, title: val },
+                }));
+              }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
             />
           ),
         },
         {
           key: 'focusKeyword' as FieldKey,
-          label: 'Focus Keyword',
-          current: selectedOpt.originalSnapshot.focusKeyword || 'Not set',
+          label: FIELD_DISPLAY_LABELS.focusKeyword,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.focusKeyword),
+          advisoryOnly:
+            selectedOpt.entityType === 'url' ||
+            selectedOpt.remoteId <= 0 ||
+            !isFieldWritableForTarget(
+              'focusKeyword',
+              selectedOpt.entityType,
+              activeSeoPlugin,
+              selectedOpt.remoteId
+            ),
+          current: formatCurrentPlaceholder(
+            selectedOpt.originalSnapshot.focusKeyword,
+            selectedOpt.originalSnapshotSources?.focusKeyword
+          ),
           recommended: (
             <input
               type="text"
-              disabled={!canEditSelected || fieldDecisions.focusKeyword === 'rejected'}
+              disabled={!canEditSelected}
               value={editKeyword}
-              onChange={(e) => setEditKeyword(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                handleEditableValueChange('focusKeyword', (p) => ({
+                  ...p,
+                  keyword: val,
+                }));
+              }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
             />
           ),
         },
         {
           key: 'seoTitle' as FieldKey,
-          label: 'SEO Meta Title',
-          current: selectedOpt.originalSnapshot.seoTitle || 'Not set',
+          label: FIELD_DISPLAY_LABELS.seoTitle,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.seoTitle),
+          advisoryOnly:
+            selectedOpt.entityType === 'url' ||
+            selectedOpt.remoteId <= 0 ||
+            !isFieldWritableForTarget(
+              'seoTitle',
+              selectedOpt.entityType,
+              activeSeoPlugin,
+              selectedOpt.remoteId
+            ),
+          current: formatCurrentPlaceholder(
+            selectedOpt.originalSnapshot.seoTitle,
+            selectedOpt.originalSnapshotSources?.seoTitle
+          ),
           recommended: (
             <div className="space-y-1">
               <input
                 type="text"
-                disabled={!canEditSelected || fieldDecisions.seoTitle === 'rejected'}
+                disabled={!canEditSelected}
                 value={editDraft.seoTitle || ''}
-                onChange={(e) => setEditDraft((d) => ({ ...d, seoTitle: e.target.value }))}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  handleEditableValueChange('seoTitle', (p) => ({
+                    ...p,
+                    draft: { ...p.draft, seoTitle: val },
+                  }));
+                }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
               />
               <div className="flex items-center justify-between text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
@@ -932,17 +1295,34 @@ export function OptimizationCenterView({
         },
         {
           key: 'seoDescription' as FieldKey,
-          label: 'Meta Description',
-          current: selectedOpt.originalSnapshot.seoDescription || 'Not set',
+          label: FIELD_DISPLAY_LABELS.seoDescription,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.seoDescription),
+          advisoryOnly:
+            selectedOpt.entityType === 'url' ||
+            selectedOpt.remoteId <= 0 ||
+            !isFieldWritableForTarget(
+              'seoDescription',
+              selectedOpt.entityType,
+              activeSeoPlugin,
+              selectedOpt.remoteId
+            ),
+          current: formatCurrentPlaceholder(
+            selectedOpt.originalSnapshot.seoDescription,
+            selectedOpt.originalSnapshotSources?.seoDescription
+          ),
           recommended: (
             <div className="space-y-1">
               <textarea
                 rows={3}
-                disabled={!canEditSelected || fieldDecisions.seoDescription === 'rejected'}
+                disabled={!canEditSelected}
                 value={editDraft.seoDescription || ''}
-                onChange={(e) =>
-                  setEditDraft((d) => ({ ...d, seoDescription: e.target.value }))
-                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  handleEditableValueChange('seoDescription', (p) => ({
+                    ...p,
+                    draft: { ...p.draft, seoDescription: val },
+                  }));
+                }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
               />
               <div className="flex items-center justify-between text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
@@ -962,40 +1342,76 @@ export function OptimizationCenterView({
         },
         {
           key: 'shortDescription' as FieldKey,
-          label: 'Short Description / Excerpt',
-          current:
-            stripTagsPreview(selectedOpt.originalSnapshot.shortDescription) || 'Not set',
+          label: FIELD_DISPLAY_LABELS.shortDescription,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.shortDescription),
+          advisoryOnly:
+            selectedOpt.entityType === 'url' ||
+            selectedOpt.remoteId <= 0 ||
+            !isFieldWritableForTarget(
+              'shortDescription',
+              selectedOpt.entityType,
+              activeSeoPlugin,
+              selectedOpt.remoteId
+            ),
+          current: formatCurrentPlaceholder(
+            selectedOpt.originalSnapshot.shortDescription,
+            selectedOpt.originalSnapshotSources?.shortDescription,
+            true
+          ),
           recommended: (
             <textarea
               rows={2}
-              disabled={!canEditSelected || fieldDecisions.shortDescription === 'rejected'}
+              disabled={!canEditSelected}
               value={editDraft.shortDescription || ''}
-              onChange={(e) =>
-                setEditDraft((d) => ({ ...d, shortDescription: e.target.value }))
-              }
+              onChange={(e) => {
+                const val = e.target.value;
+                handleEditableValueChange('shortDescription', (p) => ({
+                  ...p,
+                  draft: { ...p.draft, shortDescription: val },
+                }));
+              }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
             />
           ),
         },
         {
           key: 'description' as FieldKey,
-          label: 'Body Copy / HTML',
+          label: FIELD_DISPLAY_LABELS.description,
+          sourceLabel: formatOriginalSourceLabel(selectedOpt.originalSnapshotSources?.description),
+          advisoryOnly:
+            selectedOpt.entityType === 'url' ||
+            selectedOpt.remoteId <= 0 ||
+            !isFieldWritableForTarget(
+              'description',
+              selectedOpt.entityType,
+              activeSeoPlugin,
+              selectedOpt.remoteId
+            ),
           current:
             stripTagsPreview(selectedOpt.originalSnapshot.description).slice(0, 420) ||
-            'No body copy captured in snapshot',
+            (selectedOpt.originalSnapshotSources?.description === 'unavailable'
+              ? 'Could not retrieve body copy from page'
+              : 'No body copy captured in snapshot'),
           recommended: (
             <textarea
               rows={5}
-              disabled={!canEditSelected || fieldDecisions.description === 'rejected'}
+              disabled={!canEditSelected}
               value={editDraft.description || ''}
-              onChange={(e) => setEditDraft((d) => ({ ...d, description: e.target.value }))}
+              onChange={(e) => {
+                const val = e.target.value;
+                handleEditableValueChange('description', (p) => ({
+                  ...p,
+                  draft: { ...p.draft, description: val },
+                }));
+              }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
             />
           ),
         },
         {
           key: 'headings' as FieldKey,
-          label: 'Heading Structure',
+          label: FIELD_DISPLAY_LABELS.headings,
+          advisoryOnly: true,
           current: 'Existing page H1 / H2 hierarchy',
           recommended:
             (editDraft.headingSuggestions || []).length === 0 ? (
@@ -1014,7 +1430,8 @@ export function OptimizationCenterView({
         },
         {
           key: 'imageAlt' as FieldKey,
-          label: 'Image Alt Text',
+          label: FIELD_DISPLAY_LABELS.imageAlt,
+          advisoryOnly: true,
           current: 'Existing image alt attributes',
           recommended:
             (editDraft.imageAltSuggestions || []).length === 0 ? (
@@ -1033,7 +1450,8 @@ export function OptimizationCenterView({
         },
         {
           key: 'internalLinks' as FieldKey,
-          label: 'Internal Links',
+          label: FIELD_DISPLAY_LABELS.internalLinks,
+          advisoryOnly: true,
           current: 'Existing outbound internal links',
           recommended:
             selectedOpt.internalLinksSuggested.length === 0 ? (
@@ -1205,6 +1623,7 @@ export function OptimizationCenterView({
 
           {/* 2. Page Optimization Form */}
           <form
+            ref={generatorSectionRef}
             onSubmit={handleGenerate}
             className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 dark:border-slate-800 dark:bg-slate-900"
           >
@@ -1268,7 +1687,7 @@ export function OptimizationCenterView({
                     <optgroup label="WordPress & WooCommerce Catalog">
                       {wpTargetOptions.map((opt) => (
                         <option key={opt.key} value={opt.key}>
-                          [{opt.entityType.toUpperCase()}] {opt.title}
+                          [{opt.entityType.toUpperCase()}] {opt.displayLabel}
                         </option>
                       ))}
                     </optgroup>
@@ -1277,7 +1696,7 @@ export function OptimizationCenterView({
                     <optgroup label="Crawled Website Pages">
                       {crawlTargetOptions.map((opt) => (
                         <option key={opt.key} value={opt.key}>
-                          {opt.title}
+                          {opt.displayLabel}
                           {opt.crawlScore !== undefined ? ` (Audit ${opt.crawlScore}/100)` : ''}
                         </option>
                       ))}
@@ -1575,7 +1994,7 @@ export function OptimizationCenterView({
                           <>
                             <button
                               type="button"
-                              onClick={handleSaveEdits}
+                              onClick={handleSaveFieldDecisions}
                               disabled={savingEdits}
                               className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                             >
@@ -1584,7 +2003,7 @@ export function OptimizationCenterView({
                               ) : (
                                 <Save className="h-3.5 w-3.5" />
                               )}
-                              <span>Save</span>
+                              <span>Save Field Decisions</span>
                             </button>
 
                             <button
@@ -1596,18 +2015,6 @@ export function OptimizationCenterView({
                               <XCircle className="h-3.5 w-3.5" />
                               <span>Reject All</span>
                             </button>
-
-                            {hasRejectedField && (
-                              <button
-                                type="button"
-                                onClick={() => handleBulkDecision('approve_selected')}
-                                disabled={savingEdits}
-                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-3.5 text-xs font-medium text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                                <span>Approve Selected</span>
-                              </button>
-                            )}
 
                             <button
                               type="button"
@@ -1627,11 +2034,27 @@ export function OptimizationCenterView({
                           <button
                             type="button"
                             onClick={() => setConfirmApplyOpen(true)}
-                            disabled={applyingLive || !activeWpConn}
+                            disabled={
+                              !wpLivePublishingEnabled ||
+                              applyingLive ||
+                              savingEdits ||
+                              hasUnsavedEdits ||
+                              isLegacyDraft ||
+                              !activeWpConn ||
+                              eligibleWritableFields.length === 0
+                            }
                             title={
-                              !activeWpConn
+                              !wpLivePublishingEnabled
+                                ? 'Live WordPress publishing is temporarily disabled pending server-authoritative audit storage'
+                                : isLegacyDraft
+                                ? 'Review and approve individual fields first before pushing a legacy draft live'
+                                : hasUnsavedEdits
+                                ? 'Save your pending field edits before pushing live'
+                                : !activeWpConn
                                 ? 'Connect WordPress / WooCommerce first in the WordPress Sync tab'
-                                : 'Push approved SEO changes to live site'
+                                : eligibleWritableFields.length === 0
+                                ? 'Approve at least one changed writable field to enable live WordPress sync'
+                                : `Push ${eligibleWritableFields.length} approved writable field(s) to live site`
                             }
                             className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700 disabled:opacity-50"
                           >
@@ -1640,7 +2063,13 @@ export function OptimizationCenterView({
                             ) : (
                               <UploadCloud className="h-3.5 w-3.5" />
                             )}
-                            <span>{applyingLive ? 'Applying Live...' : 'Apply to WordPress'}</span>
+                            <span>
+                              {!wpLivePublishingEnabled
+                                ? 'Live Sync Paused'
+                                : applyingLive
+                                ? 'Applying Live...'
+                                : `Apply to WordPress (${eligibleWritableFields.length})`}
+                            </span>
                           </button>
                         )}
 
@@ -1663,7 +2092,19 @@ export function OptimizationCenterView({
                               <button
                                 type="button"
                                 onClick={handleRollback}
-                                disabled={rollingBack}
+                                disabled={
+                                  !wpLivePublishingEnabled ||
+                                  rollingBack ||
+                                  !selectedOpt.appliedFields?.length ||
+                                  !selectedOpt.appliedSnapshot
+                                }
+                                title={
+                                  !wpLivePublishingEnabled
+                                    ? 'Live WordPress rollback is temporarily disabled pending server-authoritative audit storage'
+                                    : !selectedOpt.appliedFields?.length || !selectedOpt.appliedSnapshot
+                                    ? 'Rollback is blocked because verified pre-apply field values were not recorded on this legacy record.'
+                                    : `Restore applied fields (${selectedOpt.appliedFields.join(', ')})`
+                                }
                                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-amber-300 px-3 text-xs font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/30"
                               >
                                 {rollingBack ? (
@@ -1671,13 +2112,76 @@ export function OptimizationCenterView({
                                 ) : (
                                   <RotateCcw className="h-3.5 w-3.5" />
                                 )}
-                                <span>Undo Live Update</span>
+                                <span>
+                                  {!wpLivePublishingEnabled ? 'Rollback Paused' : 'Undo Live Update'}
+                                </span>
                               </button>
                             )}
                           </>
                         )}
                       </div>
                     </div>
+
+                    {!wpLivePublishingEnabled && (
+                      <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-300">
+                        Live WordPress publishing &amp; rollback are temporarily paused while server-authoritative audit storage is finalized. Generating drafts, editing copy, individual per-field approvals/rejections, saving decisions, and copying advisory recommendations remain active.
+                      </div>
+                    )}
+
+                    {reconciliationNotice && (
+                      <div className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <span>{reconciliationNotice}</span>
+                      </div>
+                    )}
+
+                    {/* Per-Field Decision Summary Counts */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-medium tabular-nums">
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          Approved: {fieldCounts.approved}
+                        </span>
+                        <span className="text-amber-700 dark:text-amber-400">
+                          Pending: {fieldCounts.pending}
+                        </span>
+                        <span className="text-red-700 dark:text-red-400">
+                          Rejected: {fieldCounts.rejected}
+                        </span>
+                        <span className="text-slate-600 dark:text-slate-300">
+                          No Change Required: {fieldCounts.noChange}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Advisory Only: {fieldCounts.advisory}
+                        </span>
+                      </div>
+                      {hasUnsavedEdits && (
+                        <span className="font-medium text-amber-700 dark:text-amber-400">
+                          Unsaved edits · approval reset to Pending
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Legacy Draft / Unavailable Snapshot Notice */}
+                    {(isLegacyDraft || hasUnavailableOriginal) && canEditSelected && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                        <div className="flex items-start gap-2 min-w-0 flex-1">
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                          <span>
+                            {isLegacyDraft
+                              ? 'Legacy draft notice: this draft predates per-field approvals. All fields are held in Pending review until you explicitly approve individual fields or generate a fresh draft.'
+                              : 'Some original page values could not be retrieved when this draft was generated. Generate a fresh draft to re-fetch live HTML metadata without modifying immutable history.'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleStartFreshDraftFromSelected}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/50"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>Create Fresh Draft</span>
+                        </button>
+                      </div>
+                    )}
 
                     {lastActionFeedback && (
                       <div
@@ -1704,18 +2208,37 @@ export function OptimizationCenterView({
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
                     {comparisonFields.map((field) => {
                       const decision = fieldDecisions[field.key];
+                      const isNoChange = noChangeFieldSet.has(field.key);
                       return (
                         <div key={field.key} className="p-5 space-y-3">
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2">
                               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                                 {field.label}
                               </h4>
-                              {decision !== 'pending' && (
-                                <StatusText
-                                  label={decision === 'approved' ? 'Approved' : 'Rejected'}
-                                  tone={decision === 'approved' ? 'success' : 'danger'}
-                                />
+                              <StatusText
+                                label={
+                                  decision === 'approved'
+                                    ? 'Approved'
+                                    : decision === 'rejected'
+                                    ? 'Rejected'
+                                    : 'Pending'
+                                }
+                                tone={
+                                  decision === 'approved'
+                                    ? 'success'
+                                    : decision === 'rejected'
+                                    ? 'danger'
+                                    : 'warning'
+                                }
+                              />
+                              {isNoChange && (
+                                <StatusText label="No Change Required" tone="neutral" />
+                              )}
+                              {field.advisoryOnly && (
+                                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                  · Advisory Only
+                                </span>
                               )}
                             </div>
 
@@ -1723,8 +2246,9 @@ export function OptimizationCenterView({
                               <div className="flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  disabled={savingEdits}
                                   onClick={() => handleFieldDecision(field.key, 'approved')}
-                                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                                     decision === 'approved'
                                       ? 'bg-emerald-600 text-white'
                                       : 'border border-slate-300 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-emerald-950/30'
@@ -1735,8 +2259,9 @@ export function OptimizationCenterView({
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={savingEdits}
                                   onClick={() => handleFieldDecision(field.key, 'rejected')}
-                                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                                     decision === 'rejected'
                                       ? 'bg-red-600 text-white'
                                       : 'border border-slate-300 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-red-950/30'
@@ -1745,25 +2270,41 @@ export function OptimizationCenterView({
                                   <XCircle className="h-3 w-3" />
                                   <span>Reject</span>
                                 </button>
+                                {decision !== 'pending' && (
+                                  <button
+                                    type="button"
+                                    disabled={savingEdits}
+                                    onClick={() => handleFieldDecision(field.key, 'pending')}
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    <span>Reset</span>
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-                            <div className="md:col-span-5">
+                            <div className="md:col-span-5 space-y-1">
                               <div className="mb-1 text-[11px] font-medium text-slate-500 md:hidden">
                                 Existing SEO Value
                               </div>
                               <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-700 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-300 min-h-[38px] break-words">
                                 {field.current}
                               </div>
+                              {'sourceLabel' in field && field.sourceLabel && (
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                                  {field.sourceLabel}
+                                </div>
+                              )}
                             </div>
 
                             <div className="md:col-span-7">
                               <div className="mb-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-400 md:hidden">
                                 AI-Recommended Value
                               </div>
-                              <div className={decision === 'rejected' ? 'opacity-50' : ''}>
+                              <div className={decision === 'rejected' ? 'opacity-60' : ''}>
                                 {field.recommended}
                               </div>
                             </div>
@@ -1772,23 +2313,88 @@ export function OptimizationCenterView({
                       );
                     })}
 
-                    {/* Strategy Notes & FAQ JSON-LD Schema */}
-                    <div className="p-5">
-                      <button
-                        type="button"
-                        onClick={() => setShowNotesAndSchema((v) => !v)}
-                        className="flex w-full items-center justify-between text-left text-xs font-semibold text-slate-800 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
-                      >
-                        <span>AI Strategy Notes &amp; FAQ JSON-LD Schema</span>
-                        {showNotesAndSchema ? (
-                          <ChevronUp className="h-4 w-4 text-slate-400" />
-                        ) : (
-                          <ChevronDown className="h-4 w-4 text-slate-400" />
+                    {/* Strategy Notes & FAQ JSON-LD Schema (10th Persisted Approval Field) */}
+                    <div className="p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowNotesAndSchema((v) => !v)}
+                            className="inline-flex items-center gap-1.5 text-left text-xs font-semibold text-slate-800 hover:text-indigo-600 dark:text-slate-200 dark:hover:text-indigo-400"
+                          >
+                            <span>AI Strategy Notes &amp; FAQ JSON-LD Schema</span>
+                            {showNotesAndSchema ? (
+                              <ChevronUp className="h-4 w-4 text-slate-400" />
+                            ) : (
+                              <ChevronDown className="h-4 w-4 text-slate-400" />
+                            )}
+                          </button>
+                          <StatusText
+                            label={
+                              fieldDecisions.faqSchema === 'approved'
+                                ? 'Approved'
+                                : fieldDecisions.faqSchema === 'rejected'
+                                ? 'Rejected'
+                                : 'Pending'
+                            }
+                            tone={
+                              fieldDecisions.faqSchema === 'approved'
+                                ? 'success'
+                                : fieldDecisions.faqSchema === 'rejected'
+                                ? 'danger'
+                                : 'warning'
+                            }
+                          />
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            · Advisory Only
+                          </span>
+                        </div>
+
+                        {canEditSelected && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={savingEdits}
+                              onClick={() => handleFieldDecision('faqSchema', 'approved')}
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                fieldDecisions.faqSchema === 'approved'
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'border border-slate-300 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-emerald-950/30'
+                              }`}
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              <span>Approve</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingEdits}
+                              onClick={() => handleFieldDecision('faqSchema', 'rejected')}
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                fieldDecisions.faqSchema === 'rejected'
+                                  ? 'bg-red-600 text-white'
+                                  : 'border border-slate-300 text-slate-700 hover:bg-red-50 hover:text-red-700 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-red-950/30'
+                              }`}
+                            >
+                              <XCircle className="h-3 w-3" />
+                              <span>Reject</span>
+                            </button>
+                            {fieldDecisions.faqSchema !== 'pending' && (
+                              <button
+                                type="button"
+                                disabled={savingEdits}
+                                onClick={() => handleFieldDecision('faqSchema', 'pending')}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                <span>Reset</span>
+                              </button>
+                            )}
+                          </div>
                         )}
-                      </button>
+                      </div>
 
                       {showNotesAndSchema && (
-                        <div className="mt-4 space-y-4">
+                        <div className="mt-2 space-y-4">
                           {selectedOpt.aiNotes && (
                             <div>
                               <div className="mb-1 text-[11px] font-medium text-slate-500">
@@ -1807,9 +2413,17 @@ export function OptimizationCenterView({
                               rows={6}
                               disabled={!canEditSelected}
                               value={editFaqJson}
-                              onChange={(e) => setEditFaqJson(e.target.value)}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                handleEditableValueChange('faqSchema', (p) => ({
+                                  ...p,
+                                  faqJson: val,
+                                }));
+                              }}
                               placeholder="No FAQ schema generated"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40"
+                              className={`w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-900 outline-none focus:border-indigo-600 disabled:bg-slate-100 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:disabled:bg-slate-800/40 ${
+                                fieldDecisions.faqSchema === 'rejected' ? 'opacity-60' : ''
+                              }`}
                             />
                           </div>
                         </div>
@@ -1824,10 +2438,10 @@ export function OptimizationCenterView({
           {/* Explicit Live Apply Confirmation Modal */}
           {confirmApplyOpen && selectedOpt && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
-              <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+              <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl dark:border-slate-800 dark:bg-slate-900">
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
-                    Confirm Live Site Update
+                    Confirm Approved-Only Live Update
                   </h3>
                   <button
                     type="button"
@@ -1839,15 +2453,39 @@ export function OptimizationCenterView({
                   </button>
                 </div>
                 <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                  You are about to push approved SEO changes to live{' '}
+                  You are about to push <strong>only</strong> your explicitly{' '}
+                  <strong>Approved</strong> and changed writable fields to{' '}
                   <strong>
-                    {selectedOpt.entityType.toUpperCase()} #{selectedOpt.remoteId}
+                    {websites.find((w) => w.id === selectedOpt.websiteId)?.name ||
+                      activeWpConn?.siteUrl ||
+                      'Connected Website'}
                   </strong>{' '}
-                  via the WordPress/WooCommerce REST API. Your original snapshot remains stored in
-                  Firestore for rollback.
+                  ({selectedOpt.entityType.toUpperCase()} #{selectedOpt.remoteId}). Pending,
+                  Rejected, No Change Required, and Advisory-Only fields are excluded.
                 </p>
-                <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300 break-all">
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300 break-all">
                   Target URL: {selectedOpt.targetUrl}
+                </div>
+                <div className="mt-3 space-y-2 max-h-56 overflow-y-auto">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Fields to be updated ({eligibleWritableFields.length})
+                  </div>
+                  {eligibleWritableFields.map((item) => (
+                    <div
+                      key={item.field}
+                      className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-2.5 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/20"
+                    >
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        {FIELD_DISPLAY_LABELS[item.field]}
+                      </div>
+                      <div className="mt-1 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        Current: {stripTagsPreview(item.currentOriginalValue) || 'Empty / Unset'}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-emerald-800 dark:text-emerald-300">
+                        New: {stripTagsPreview(item.nextValue)}
+                      </div>
+                    </div>
+                  ))}
                 </div>
                 <div className="mt-5 flex justify-end gap-2">
                   <button
@@ -1863,7 +2501,7 @@ export function OptimizationCenterView({
                     className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
                   >
                     <UploadCloud className="h-3.5 w-3.5" />
-                    <span>Confirm &amp; Push Live</span>
+                    <span>Confirm &amp; Push {eligibleWritableFields.length} Field(s)</span>
                   </button>
                 </div>
               </div>

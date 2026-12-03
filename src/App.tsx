@@ -239,7 +239,7 @@ function WorkspaceApp() {
       websiteId,
       entityType: 'url',
       targetUrl: page.url,
-      title: page.title || page.h1,
+      title: page.h1 || '',
     });
     setOnPageInitialTab('drafts');
     setActiveSection('on-page-seo');

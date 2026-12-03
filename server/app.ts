@@ -47,8 +47,10 @@ import {
 } from './pagespeed.ts';
 import {
   type DetectedSeoPlugin,
+  type RemoteEntitySnapshot,
   type WpEntityType,
   type WpSecrets,
+  fetchRemoteEntitySnapshot,
   importWordPressCatalog,
   pushChangeToWordPress,
   verifyWordPressConnection,
@@ -59,6 +61,20 @@ import {
   fetchVerifiedKeywordMetrics,
   getKeywordProvidersStatus,
 } from './keywordProviders.ts';
+import {
+  getDraftFieldValue,
+  getEligibleWritableApplyFields,
+  getWritableFieldsForTarget,
+  isFieldNoChangeRequired,
+  isLegacyDraftWithoutFieldApprovals,
+} from '../src/lib/onpageSeo.ts';
+import type {
+  FieldDecision,
+  OptimizationDraftFields,
+  OptimizationFieldKey,
+  OriginalValueSource,
+  WritableOptimizationFieldKey,
+} from '../src/types/index.ts';
 
 const rateBuckets = new Map<string, number[]>();
 function createRateLimiter(limit: number, windowMs: number, scope = 'default') {
@@ -117,10 +133,17 @@ export interface OptimizeOnPageInput {
   targetUrl: string;
   targetKeyword?: string;
   currentTitle?: string;
+  currentTitleSource?: OriginalValueSource;
   currentDescription?: string;
+  currentDescriptionSource?: OriginalValueSource;
   currentShortDescription?: string;
+  currentShortDescriptionSource?: OriginalValueSource;
   currentSeoTitle?: string;
+  currentSeoTitleSource?: OriginalValueSource;
   currentSeoDescription?: string;
+  currentSeoDescriptionSource?: OriginalValueSource;
+  currentFocusKeyword?: string;
+  currentFocusKeywordSource?: OriginalValueSource;
   missingAltCount?: number;
   siteInventory?: Array<{ title: string; url: string }>;
 }
@@ -186,20 +209,42 @@ export async function runOnPageSeoOptimization(
     });
   }
 
-  const cleanTitle = stripHtmlToText(input.currentTitle, 220);
-  const cleanSeoTitle = stripHtmlToText(input.currentSeoTitle, 220);
-  const cleanSeoDescription = stripHtmlToText(input.currentSeoDescription, 400);
-  const cleanShortDesc = stripHtmlToText(input.currentShortDescription, 400);
-  const cleanDesc = stripHtmlToText(input.currentDescription, 1200);
-  const effectiveKeyword = stripHtmlToText(input.targetKeyword || cleanTitle, 160);
+  const normalizedEntityType = String(input.entityType || 'page').toLowerCase();
+  const isUrlTarget = normalizedEntityType === 'url';
+
+  const providedTitle = String(input.currentTitle || '').trim().slice(0, 300);
+  const providedSeoTitle = String(input.currentSeoTitle || '').trim().slice(0, 300);
+  const providedSeoDescription = String(input.currentSeoDescription || '').trim().slice(0, 600);
+  const providedShortDesc = String(input.currentShortDescription || '').trim().slice(0, 5000);
+  const providedDesc = String(input.currentDescription || '').trim().slice(0, 25000);
+  const providedFocusKw = String(input.currentFocusKeyword || '').trim().slice(0, 200);
+
+  const cleanTitle = stripHtmlToText(providedTitle, 220);
+  const cleanSeoTitle = stripHtmlToText(providedSeoTitle, 220);
+  const cleanSeoDescription = stripHtmlToText(providedSeoDescription, 400);
+  const cleanShortDesc = stripHtmlToText(providedShortDesc, 400);
+  const cleanDesc = stripHtmlToText(providedDesc, 1200);
+  const effectiveKeyword = stripHtmlToText(input.targetKeyword || cleanTitle || cleanSeoTitle, 160);
 
   // Conditionally enrich context only when metadata/body is sparse, with a true 3.5s abort deadline
+  let liveTitle = '';
+  let liveMetaDesc = '';
   let liveExcerpt = '';
   let liveH1 = '';
   let missingImgSample: string[] = [];
   let crawlMs = 0;
+  let liveCrawlOutcome: 'not_needed' | 'succeeded' | 'failed' = 'not_needed';
+  const seoTitleExplicitlyKnownEmpty = input.currentSeoTitleSource === 'known_empty';
+  const seoDescExplicitlyKnownEmpty = input.currentSeoDescriptionSource === 'known_empty';
+  const missingSeoTitle = !cleanSeoTitle && !seoTitleExplicitlyKnownEmpty;
+  const missingSeoDesc =
+    !cleanSeoDescription &&
+    !seoDescExplicitlyKnownEmpty &&
+    (input.currentSeoDescription !== undefined ||
+      input.currentSeoDescriptionSource === 'unavailable' ||
+      isUrlTarget);
   const needsLiveCrawl =
-    cleanDesc.length < 120 || (!cleanSeoTitle && !cleanSeoDescription);
+    cleanDesc.length < 120 || !cleanTitle || missingSeoTitle || missingSeoDesc;
   if (needsLiveCrawl) {
     const crawlStart = Date.now();
     const crawlTimeoutMs =
@@ -211,9 +256,12 @@ export async function runOnPageSeoOptimization(
         inspectFn(targetUrl, 0, crawlTimeoutMs),
         deps.deadlineSignal
       );
+      liveTitle = stripHtmlToText(raw.page.title, 300);
+      liveMetaDesc = stripHtmlToText(raw.page.metaDescription, 600);
       liveExcerpt = stripHtmlToText(raw.page.bodyExcerpt, 900);
-      liveH1 = stripHtmlToText(raw.page.h1, 180);
+      liveH1 = stripHtmlToText(raw.page.h1, 300);
       missingImgSample = (raw.page.imageAltsMissingSample || []).slice(0, 3);
+      liveCrawlOutcome = 'succeeded';
     } catch {
       if (deps.deadlineSignal?.aborted) {
         throw new GeminiClassifiedError({
@@ -226,18 +274,73 @@ export async function runOnPageSeoOptimization(
           correlationId,
         });
       }
+      liveCrawlOutcome = 'failed';
       // Fallback cleanly to provided fields when live fetch times out or is blocked
     } finally {
       crawlMs = Date.now() - crawlStart;
     }
   }
 
+  // Resolve exact original values & source attribution without ever substituting <title> for missing H1
+  const resolvedTitle = cleanTitle || liveH1 || '';
+  const resolvedTitleSource: OriginalValueSource = cleanTitle
+    ? input.currentTitleSource || (isUrlTarget ? 'html_h1' : 'wp_entity_title')
+    : liveH1
+    ? 'html_h1'
+    : input.currentTitleSource === 'known_empty' || liveCrawlOutcome === 'succeeded'
+    ? 'known_empty'
+    : 'unavailable';
+
+  const resolvedSeoTitle = cleanSeoTitle || liveTitle || '';
+  const resolvedSeoTitleSource: OriginalValueSource = cleanSeoTitle
+    ? input.currentSeoTitleSource || (isUrlTarget ? 'html_title' : 'rank_math_meta')
+    : liveTitle
+    ? 'html_title'
+    : liveCrawlOutcome === 'succeeded'
+    ? 'known_empty'
+    : input.currentSeoTitleSource === 'known_empty'
+    ? 'known_empty'
+    : 'unavailable';
+
+  const resolvedSeoDescription = cleanSeoDescription || liveMetaDesc || '';
+  const resolvedSeoDescriptionSource: OriginalValueSource = cleanSeoDescription
+    ? input.currentSeoDescriptionSource || (isUrlTarget ? 'html_meta_description' : 'rank_math_meta')
+    : liveMetaDesc
+    ? 'html_meta_description'
+    : liveCrawlOutcome === 'succeeded'
+    ? 'known_empty'
+    : input.currentSeoDescriptionSource === 'known_empty'
+    ? 'known_empty'
+    : 'unavailable';
+
+  const resolvedShortDescription = providedShortDesc || '';
+  const resolvedShortDescriptionSource: OriginalValueSource = providedShortDesc
+    ? input.currentShortDescriptionSource || 'wp_entity_excerpt'
+    : isUrlTarget
+    ? 'unavailable'
+    : input.currentShortDescriptionSource || 'known_empty';
+
+  const resolvedDescription = providedDesc || liveExcerpt || '';
+  const resolvedDescriptionSource: OriginalValueSource = providedDesc
+    ? input.currentDescriptionSource || 'wp_entity_content'
+    : liveExcerpt
+    ? 'html_body_excerpt'
+    : liveCrawlOutcome === 'succeeded'
+    ? 'known_empty'
+    : 'unavailable';
+
+  const resolvedFocusKeyword = providedFocusKw || '';
+  const resolvedFocusKeywordSource: OriginalValueSource = providedFocusKw
+    ? input.currentFocusKeywordSource || 'rank_math_meta'
+    : isUrlTarget
+    ? 'unavailable'
+    : input.currentFocusKeywordSource || 'known_empty';
+
   const bodyContext = cleanDesc || liveExcerpt || 'No body copy provided';
   const inventoryList = (Array.isArray(input.siteInventory) ? input.siteInventory : [])
     .filter((i) => i?.url && i?.title && i.url !== targetUrl)
     .slice(0, 6);
 
-  const normalizedEntityType = String(input.entityType || 'page').toLowerCase();
   const includeShortDesc = normalizedEntityType === 'product' || cleanShortDesc.length > 0;
   const configuredModels = getConfiguredGeminiModels();
 
@@ -335,10 +438,10 @@ export async function runOnPageSeoOptimization(
     contents: `Optimize on-page SEO for this ${input.entityType || 'page'}:
 URL: ${targetUrl}
 Focus Keyword: "${effectiveKeyword}"
-Current Title: "${cleanTitle || 'Not set'}"
-Current H1: "${liveH1 || 'Not set'}"
-Current SEO Meta Title: "${cleanSeoTitle || 'Not set'}"
-Current SEO Meta Description: "${cleanSeoDescription || 'Not set'}"${
+Current Page/Product Title: "${resolvedTitle || 'Not set'}"
+Current H1: "${liveH1 || (resolvedTitleSource === 'html_h1' ? resolvedTitle : 'Not set')}"
+Current SEO Meta Title: "${resolvedSeoTitle || 'Not set'}"
+Current SEO Meta Description: "${resolvedSeoDescription || 'Not set'}"${
       includeShortDesc ? `\nShort Summary: "${cleanShortDesc || 'None'}"` : ''
     }
 Page Excerpt: "${bodyContext.slice(0, 900)}"
@@ -494,6 +597,22 @@ Rules:
     internalLinksSuggested: parsed.internalLinksSuggested,
     faqSchemaJson: faqSchemaObj ? JSON.stringify(faqSchemaObj, null, 2).slice(0, 12000) : '',
     aiNotes: parsed.aiNotes.slice(0, 2000),
+    resolvedOriginals: {
+      title: resolvedTitle,
+      seoTitle: resolvedSeoTitle,
+      seoDescription: resolvedSeoDescription,
+      shortDescription: resolvedShortDescription,
+      description: resolvedDescription,
+      focusKeyword: resolvedFocusKeyword,
+    },
+    originalSources: {
+      title: resolvedTitleSource,
+      seoTitle: resolvedSeoTitleSource,
+      seoDescription: resolvedSeoDescriptionSource,
+      shortDescription: resolvedShortDescriptionSource,
+      description: resolvedDescriptionSource,
+      focusKeyword: resolvedFocusKeywordSource,
+    },
     correlationId: generationResult.correlationId,
     meta: {
       modelUsed: generationResult.modelUsed,
@@ -508,12 +627,73 @@ Rules:
   };
 }
 
+export interface WpApplyDeps {
+  fsGetDoc?: typeof fsGetDoc;
+  fsUpdateDoc?: typeof fsUpdateDoc;
+  fsWriteSyncLog?: typeof fsWriteSyncLog;
+  decryptSecrets?: typeof decryptSecrets;
+  fetchRemoteEntitySnapshot?: typeof fetchRemoteEntitySnapshot;
+  pushChangeToWordPress?: typeof pushChangeToWordPress;
+  inspectPageRaw?: typeof inspectPageRaw;
+}
+
 export interface CreateAppOptions {
   optimizeEndpointDeadlineMs?: number;
   pagespeedEndpointDeadlineMs?: number;
   pagespeedForceRefreshCooldownMs?: number;
   pagespeedFetchFn?: typeof fetch;
   pagespeedRobotsFn?: typeof inspectRobotsAndSitemap;
+  wpApplyDeps?: WpApplyDeps;
+  /**
+   * Fail-closed default is `false` until server-authoritative audit storage
+   * (e.g., Firebase Admin SDK service account + server-only operation log)
+   * replaces user-token Firestore writes. Enabled only in isolated tests.
+   */
+  wpLivePublishingEnabled?: boolean;
+}
+
+export function isWpLivePublishingEnabled(options?: CreateAppOptions): boolean {
+  return options?.wpLivePublishingEnabled === true;
+}
+
+function hasRemoteFieldDrifted(params: {
+  field: WritableOptimizationFieldKey;
+  remoteValue: string;
+  originalValue: string;
+  originalSource?: OriginalValueSource;
+}): boolean {
+  const { field, remoteValue, originalValue, originalSource } = params;
+  if (originalSource === 'unavailable') {
+    return true;
+  }
+  if (
+    (field === 'seoTitle' && originalSource === 'html_title') ||
+    (field === 'seoDescription' && originalSource === 'html_meta_description')
+  ) {
+    // Original was read from rendered HTML because no custom plugin meta existed;
+    // drift occurs if someone later wrote a custom plugin override on WP.
+    return remoteValue.trim().length > 0;
+  }
+  if (!remoteValue.trim() && !originalValue.trim()) {
+    return false;
+  }
+  if (
+    (field === 'description' || field === 'shortDescription') &&
+    !/<[a-z][^>]*>/i.test(originalValue) &&
+    /<[a-z][^>]*>/i.test(remoteValue)
+  ) {
+    // Catalog importer strips HTML into plain summary while live WP returns raw HTML.
+    // Compare normalized plain text in that cross-representation case.
+    return (
+      stripHtmlToText(remoteValue, 25000) !== stripHtmlToText(originalValue, 25000)
+    );
+  }
+  return !isFieldNoChangeRequired({
+    field,
+    originalValue: remoteValue,
+    recommendedValue: originalValue,
+    originalSource: 'wp_entity_title',
+  });
 }
 
 export function createApp(appOptions: CreateAppOptions = {}) {
@@ -528,11 +708,32 @@ export function createApp(appOptions: CreateAppOptions = {}) {
     50,
     appOptions.pagespeedEndpointDeadlineMs ?? PAGESPEED_ENDPOINT_DEADLINE_MS
   );
+  const wpLivePublishingEnabled = isWpLivePublishingEnabled(appOptions);
   const aiLimiter = createRateLimiter(25, 60_000, 'ai');
   const optimizeInFlight = new Set<string>();
+  const applyInFlight = new Set<string>();
+  const rollbackInFlight = new Set<string>();
+  const reconciliationRequired = new Map<
+    string,
+    {
+      operation: 'apply' | 'rollback';
+      fields: WritableOptimizationFieldKey[];
+      failedAt: string;
+      reason: string;
+    }
+  >();
   const diagnosticStatusLimiter = createRateLimiter(20, 60_000, 'diag_status');
   const diagnosticBurstLimiter = createRateLimiter(2, 60_000, 'diag_burst');
   const diagnosticHourlyLimiter = createRateLimiter(8, 60 * 60_000, 'diag_hourly');
+
+  const wpFsGetDoc = appOptions.wpApplyDeps?.fsGetDoc ?? fsGetDoc;
+  const wpFsUpdateDoc = appOptions.wpApplyDeps?.fsUpdateDoc ?? fsUpdateDoc;
+  const wpFsWriteSyncLog = appOptions.wpApplyDeps?.fsWriteSyncLog ?? fsWriteSyncLog;
+  const wpDecryptSecrets = appOptions.wpApplyDeps?.decryptSecrets ?? decryptSecrets;
+  const wpFetchRemoteSnapshot =
+    appOptions.wpApplyDeps?.fetchRemoteEntitySnapshot ?? fetchRemoteEntitySnapshot;
+  const wpPushChange = appOptions.wpApplyDeps?.pushChangeToWordPress ?? pushChangeToWordPress;
+  const wpInspectPageRaw = appOptions.wpApplyDeps?.inspectPageRaw ?? inspectPageRaw;
 
   // ---------------------------------------------------------------------------
   // 0. Health Endpoint (public, zero secrets)
@@ -561,6 +762,7 @@ export function createApp(appOptions: CreateAppOptions = {}) {
         geminiPrimaryModel: geminiModels.primaryModel,
         geminiFallbackModels: geminiModels.fallbackModels,
         dedicatedVaultKey: hasDedicatedEncryptionKey(),
+        wpLivePublishingEnabled,
         pageSpeedKeyConfigured: Boolean(psiKeyCfg.apiKey),
         pageSpeedKeySource: psiKeyCfg.source,
         pageSpeedQuotaExhausted: psiQuota.quotaExhausted,
@@ -2014,19 +2216,53 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
   });
 
   app.post('/api/wordpress/apply', requireFirebaseAuth, aiLimiter, async (req, res) => {
+    if (!wpLivePublishingEnabled) {
+      res.status(503).json({
+        error:
+          'Live WordPress publishing is temporarily disabled until server-authoritative audit storage is configured. Generating, editing, per-field approval decisions, and advisory recommendations remain active.',
+        code: 'LIVE_PUBLISHING_DISABLED',
+      });
+      return;
+    }
+
     let appliedOptForLog: { websiteId: string; remoteId: number; entityType: string } | null = null;
-    try {
-      const { optimizationId, recheckLive = true } = req.body as {
+    const auth = req.firebaseAuth!;
+    const { optimizationId, expectedApprovalRevision, expectedApprovedValues, recheckLive = true } =
+      (req.body || {}) as {
         optimizationId?: string;
+        expectedApprovalRevision?: number;
+        expectedApprovedValues?: Partial<Record<WritableOptimizationFieldKey, string>>;
         recheckLive?: boolean;
       };
-      if (!optimizationId) {
-        res.status(400).json({ error: 'optimizationId is required.' });
-        return;
-      }
+    if (!optimizationId || typeof optimizationId !== 'string') {
+      res.status(400).json({ error: 'optimizationId is required.' });
+      return;
+    }
 
-      const auth = req.firebaseAuth!;
-      const opt = await fsGetDoc<{
+    const inFlightKey = `${auth.uid}:${optimizationId}`;
+    const pendingRecon = reconciliationRequired.get(inFlightKey);
+    if (pendingRecon) {
+      res.status(409).json({
+        error: `This draft had a partial remote ${pendingRecon.operation} (${pendingRecon.fields.join(', ')}) at ${pendingRecon.failedAt} and requires live reconciliation (re-import entity or create a fresh draft) before retrying.`,
+        code: 'RECONCILIATION_REQUIRED',
+        reconciliationRequired: true,
+        appliedFields: pendingRecon.fields,
+      });
+      return;
+    }
+
+    if (applyInFlight.has(inFlightKey)) {
+      res.status(409).json({
+        error: 'A live publish request for this optimization is already in progress. Please wait for it to finish.',
+        code: 'APPLY_IN_PROGRESS',
+      });
+      return;
+    }
+
+    applyInFlight.add(inFlightKey);
+    try {
+      const opt = await wpFsGetDoc<{
+        ownerId: string;
         websiteId: string;
         entityId?: string;
         remoteId: number;
@@ -2034,17 +2270,19 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         targetUrl: string;
         targetKeyword?: string;
         status: string;
-        optimizedDraft: {
-          title?: string;
-          seoTitle?: string;
-          seoDescription?: string;
-          shortDescription?: string;
-          description?: string;
-        };
+        approvalRevision?: number;
+        fieldApprovals?: Partial<Record<OptimizationFieldKey, FieldDecision>>;
+        originalSnapshot: OptimizationDraftFields & { focusKeyword?: string };
+        originalSnapshotSources?: Partial<Record<WritableOptimizationFieldKey, OriginalValueSource>>;
+        optimizedDraft: OptimizationDraftFields;
       }>(auth.idToken, 'seoOptimizations', optimizationId);
 
       if (!opt) {
         res.status(404).json({ error: 'Optimization record not found.' });
+        return;
+      }
+      if (opt.ownerId !== auth.uid) {
+        res.status(403).json({ error: 'You do not have permission to publish this optimization.' });
         return;
       }
       appliedOptForLog = {
@@ -2052,61 +2290,327 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         remoteId: opt.remoteId,
         entityType: opt.entityType,
       };
+
+      const website = await wpFsGetDoc<{ ownerId: string; url: string }>(
+        auth.idToken,
+        'websites',
+        opt.websiteId
+      );
+      if (!website || website.ownerId !== auth.uid) {
+        res.status(403).json({ error: 'Website ownership verification failed for this optimization.' });
+        return;
+      }
+
+      if (opt.entityId) {
+        const linkedEntity = await wpFsGetDoc<{
+          ownerId: string;
+          websiteId: string;
+          remoteId: number;
+          entityType: string;
+        }>(auth.idToken, 'wpEntities', opt.entityId);
+        if (
+          !linkedEntity ||
+          linkedEntity.ownerId !== auth.uid ||
+          linkedEntity.websiteId !== opt.websiteId ||
+          Number(linkedEntity.remoteId) !== Number(opt.remoteId) ||
+          linkedEntity.entityType !== opt.entityType
+        ) {
+          res.status(409).json({
+            error: 'Linked WordPress entity verification failed or no longer matches this website/entity.',
+          });
+          return;
+        }
+      }
+
       if (opt.status !== 'approved') {
         res.status(400).json({
-          error: `Safety gate: Optimization must be explicitly approved by a user before modifying live WordPress data (current status: ${opt.status}).`,
+          error: `Safety gate: Optimization must be approved before modifying live WordPress data (current status: ${opt.status}).`,
         });
         return;
       }
-      if (opt.entityType === 'url' || !opt.remoteId) {
+      if (opt.entityType === 'url' || !opt.remoteId || opt.remoteId <= 0) {
         res.status(400).json({
           error: 'This optimization targets a crawled URL without a linked WordPress/WooCommerce post or product ID. Import the entity via WordPress & WooCommerce first.',
         });
         return;
       }
 
-      const conn = await fsGetDoc<{
+      if (isLegacyDraftWithoutFieldApprovals(opt)) {
+        res.status(400).json({
+          error: 'Legacy approved drafts without persisted per-field approvals cannot be pushed automatically. Review and approve individual fields first.',
+          code: 'LEGACY_APPROVAL_REQUIRED',
+        });
+        return;
+      }
+
+      if (
+        typeof opt.approvalRevision !== 'number' ||
+        !Number.isInteger(opt.approvalRevision) ||
+        opt.approvalRevision < 1
+      ) {
+        res.status(400).json({
+          error: 'Draft is missing a valid approvalRevision. Save field decisions first before publishing.',
+          code: 'APPROVAL_REVISION_REQUIRED',
+        });
+        return;
+      }
+
+      if (
+        typeof expectedApprovalRevision !== 'number' ||
+        !Number.isInteger(expectedApprovalRevision) ||
+        expectedApprovalRevision < 1
+      ) {
+        res.status(400).json({
+          error: 'expectedApprovalRevision is required to confirm you are publishing the latest saved revision.',
+          code: 'APPROVAL_REVISION_REQUIRED',
+        });
+        return;
+      }
+
+      if (expectedApprovalRevision !== opt.approvalRevision) {
+        res.status(409).json({
+          error: 'This draft was modified or reviewed concurrently (stale approval revision). Reload the latest draft and confirm again before publishing.',
+          code: 'STALE_APPROVAL_REVISION',
+        });
+        return;
+      }
+
+      if (
+        !expectedApprovedValues ||
+        typeof expectedApprovedValues !== 'object' ||
+        Array.isArray(expectedApprovedValues)
+      ) {
+        res.status(400).json({
+          error: 'expectedApprovedValues snapshot is required so exact reviewed field text is verified before publishing.',
+          code: 'EXPECTED_APPROVED_VALUES_REQUIRED',
+        });
+        return;
+      }
+
+      const conn = await wpFsGetDoc<{
+        ownerId?: string;
         siteUrl: string;
         encryptedSecrets: string;
         seoPlugin: DetectedSeoPlugin;
       }>(auth.idToken, 'wpConnections', opt.websiteId);
 
-      if (!conn || !conn.encryptedSecrets) {
+      if (!conn || !conn.encryptedSecrets || (conn.ownerId && conn.ownerId !== auth.uid)) {
         res.status(404).json({ error: 'No active WordPress/WooCommerce connection found for this website.' });
         return;
       }
 
-      const secrets = decryptSecrets<WpSecrets>(conn.encryptedSecrets);
-      const pushRes = await pushChangeToWordPress({
-        siteUrl: conn.siteUrl,
-        secrets,
-        seoPlugin: conn.seoPlugin || 'none',
+      const seoPlugin: DetectedSeoPlugin = conn.seoPlugin || 'none';
+      const supportedWritable = getWritableFieldsForTarget(opt.entityType, seoPlugin, opt.remoteId);
+
+      // Fail closed if any approved writable field is empty (never clear live WP content silently)
+      for (const field of supportedWritable) {
+        if (opt.fieldApprovals?.[field] === 'approved') {
+          const val = getDraftFieldValue(field, opt.optimizedDraft, opt.targetKeyword);
+          if (!val.trim()) {
+            res.status(400).json({
+              error: `Safety gate: Approved field "${field}" cannot push empty text to overwrite live WordPress content. Reset or reject "${field}" or enter non-empty content first.`,
+            });
+            return;
+          }
+        }
+      }
+
+      const eligibleFields = getEligibleWritableApplyFields({
         entityType: opt.entityType,
         remoteId: opt.remoteId,
-        draft: {
-          title: opt.optimizedDraft.title,
-          description: opt.optimizedDraft.description,
-          shortDescription: opt.optimizedDraft.shortDescription,
-          seoTitle: opt.optimizedDraft.seoTitle,
-          seoDescription: opt.optimizedDraft.seoDescription,
-          focusKeyword: opt.targetKeyword,
-        },
+        seoPlugin,
+        fieldApprovals: opt.fieldApprovals,
+        originalSnapshot: opt.originalSnapshot,
+        originalSnapshotSources: opt.originalSnapshotSources,
+        optimizedDraft: opt.optimizedDraft,
+        targetKeyword: opt.targetKeyword,
       });
 
-      const appliedAt = new Date().toISOString().slice(0, 64);
-      // Matches firestore.rules transition: approved -> applied (status, appliedAt, updatedAt)
-      await fsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
-        status: 'applied',
-        appliedAt,
+      if (eligibleFields.length === 0) {
+        res.status(400).json({
+          error:
+            'No eligible changed writable fields are approved for live WordPress publishing (pending, rejected, unchanged "No Change Required", and advisory-only fields are excluded).',
+          code: 'NO_ELIGIBLE_FIELDS',
+        });
+        return;
+      }
+
+      const eligibleFieldSet = new Set(eligibleFields.map((e) => e.field));
+      for (const expectedKey of Object.keys(expectedApprovedValues)) {
+        if (!eligibleFieldSet.has(expectedKey as WritableOptimizationFieldKey)) {
+          res.status(409).json({
+            error: `Confirmed field "${expectedKey}" is no longer eligible or approved for publishing. Review and re-confirm before publishing.`,
+            code: 'STALE_APPROVED_VALUES',
+          });
+          return;
+        }
+      }
+
+      for (const item of eligibleFields) {
+        const expectedVal = expectedApprovedValues[item.field];
+        if (typeof expectedVal !== 'string') {
+          res.status(400).json({
+            error: `Confirmed value for approved field "${item.field}" is missing. Reload confirmation before publishing.`,
+            code: 'EXPECTED_APPROVED_VALUES_REQUIRED',
+          });
+          return;
+        }
+        if (expectedVal !== item.nextValue) {
+          res.status(409).json({
+            error: `Approved value for "${item.field}" changed after confirmation was opened. Please review and re-confirm before publishing.`,
+            code: 'STALE_APPROVED_VALUES',
+          });
+          return;
+        }
+      }
+
+      const secrets = wpDecryptSecrets<WpSecrets>(conn.encryptedSecrets);
+
+      // Verify current live entity on WordPress/WooCommerce before mutating anything
+      const remoteSnap: RemoteEntitySnapshot = await wpFetchRemoteSnapshot({
+        siteUrl: conn.siteUrl,
+        secrets,
+        seoPlugin,
+        entityType: opt.entityType,
+        remoteId: opt.remoteId,
+        expectedTargetUrl: opt.targetUrl,
       });
+
+      const toPush: typeof eligibleFields = [];
+      for (const item of eligibleFields) {
+        if (!remoteSnap.known[item.field]) {
+          res.status(409).json({
+            error: `Cannot verify current live WordPress value for "${item.field}". Refusing to overwrite unverified remote data.`,
+            code: 'REMOTE_VALUE_UNVERIFIED',
+          });
+          return;
+        }
+        const liveVal = remoteSnap.values[item.field] ?? '';
+        const originalBaseline =
+          opt.originalSnapshot?.[item.field] ?? '';
+
+        if (
+          hasRemoteFieldDrifted({
+            field: item.field,
+            remoteValue: liveVal,
+            originalValue: originalBaseline,
+            originalSource: opt.originalSnapshotSources?.[item.field],
+          })
+        ) {
+          res.status(409).json({
+            error: `Live WordPress content for "${item.field}" changed after this draft was generated (or original could not be verified). Generate a fresh draft and review before publishing.`,
+            code: 'REMOTE_CONTENT_DRIFT',
+          });
+          return;
+        }
+
+        // Skip if live remote already matches the approved target value
+        if (
+          isFieldNoChangeRequired({
+            field: item.field,
+            originalValue: liveVal,
+            recommendedValue: item.nextValue,
+            originalSource: 'wp_entity_title',
+          })
+        ) {
+          continue;
+        }
+
+        toPush.push(item);
+      }
+
+      if (toPush.length === 0) {
+        res.status(400).json({
+          error: 'All approved writable fields already match the live WordPress site. No remote changes were made.',
+          code: 'NO_LIVE_CHANGES_NEEDED',
+        });
+        return;
+      }
+
+      const partialDraft: {
+        title?: string;
+        description?: string;
+        shortDescription?: string;
+        seoTitle?: string;
+        seoDescription?: string;
+        focusKeyword?: string;
+      } = {};
+      const appliedFields: WritableOptimizationFieldKey[] = [];
+      const appliedSnapshot: Partial<Record<WritableOptimizationFieldKey, string>> = {};
+
+      for (const item of toPush) {
+        partialDraft[item.field] = item.nextValue;
+        appliedFields.push(item.field);
+        appliedSnapshot[item.field] = remoteSnap.values[item.field] ?? '';
+      }
+
+      const pushRes = await wpPushChange({
+        siteUrl: conn.siteUrl,
+        secrets,
+        seoPlugin,
+        entityType: opt.entityType,
+        remoteId: opt.remoteId,
+        draft: partialDraft,
+      });
+
+      const unverifiedFields = appliedFields.filter((f) => !pushRes.updatedKeys.includes(f));
+      if (!pushRes.updated || unverifiedFields.length > 0) {
+        reconciliationRequired.set(inFlightKey, {
+          operation: 'apply',
+          fields: pushRes.updatedKeys,
+          failedAt: new Date().toISOString(),
+          reason: `Unverified remote update response for: ${unverifiedFields.join(', ') || 'all fields'}.`,
+        });
+        res.status(502).json({
+          error: `WordPress response did not verify updates for (${unverifiedFields.join(', ') || appliedFields.join(', ')}). Reconcile live WordPress state before retrying.`,
+          code: 'REMOTE_RESPONSE_UNVERIFIED',
+          reconciliationRequired: true,
+        });
+        return;
+      }
+
+      const appliedAt = new Date().toISOString().slice(0, 64);
+      try {
+        await wpFsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
+          status: 'applied',
+          appliedAt,
+          appliedFields,
+          appliedSnapshot,
+        });
+      } catch (persistErr) {
+        const persistMsg = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        const failedAt = new Date().toISOString();
+        reconciliationRequired.set(inFlightKey, {
+          operation: 'apply',
+          fields: appliedFields,
+          failedAt,
+          reason: persistMsg.slice(0, 200),
+        });
+        await wpFsWriteSyncLog(auth, {
+          websiteId: opt.websiteId,
+          channel: opt.entityType === 'product' || opt.entityType === 'category' ? 'woocommerce' : 'wordpress',
+          action: `Partial outcome: WP updated #${opt.remoteId}, audit save failed`,
+          status: 'error',
+          detail: `Remote fields updated (${appliedFields.join(', ')}), but Firestore audit save failed: ${persistMsg.slice(0, 350)}`,
+        }).catch(() => {});
+        res.status(500).json({
+          error:
+            'WordPress accepted the approved update, but saving the applied audit snapshot to Firestore failed. Live reconciliation is required before retrying.',
+          code: 'PARTIAL_REMOTE_UPDATE_RECONCILIATION_REQUIRED',
+          partialRemoteUpdate: true,
+          reconciliationRequired: true,
+          appliedFields,
+        });
+        return;
+      }
 
       // Optionally re-crawl live page after applying change
       let verifiedScore: number | undefined;
       if (recheckLive && opt.targetUrl) {
         try {
-          const live = await inspectPageRaw(opt.targetUrl, 4);
+          const live = await wpInspectPageRaw(opt.targetUrl, 4);
           verifiedScore = Math.trunc(live.page.score);
-          await fsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
+          await wpFsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
             verifiedScore,
           });
         } catch {
@@ -2114,19 +2618,25 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         }
       }
 
-      await fsWriteSyncLog(auth, {
+      await wpFsWriteSyncLog(auth, {
         websiteId: opt.websiteId,
         channel: opt.entityType === 'product' || opt.entityType === 'category' ? 'woocommerce' : 'wordpress',
-        action: `Apply approved optimization #${opt.remoteId}`,
+        action: `Apply approved fields (${appliedFields.join(', ')}) #${opt.remoteId}`,
         status: 'success',
         detail: `${pushRes.detail}${verifiedScore !== undefined ? ` Post-apply live SEO score: ${verifiedScore}/100.` : ''}`,
       });
 
-      res.json({ ok: true, detail: pushRes.detail, appliedAt, verifiedScore });
+      res.json({
+        ok: true,
+        detail: pushRes.detail,
+        appliedAt,
+        appliedFields,
+        verifiedScore,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed applying optimization to WordPress.';
-      if (appliedOptForLog && req.firebaseAuth) {
-        await fsWriteSyncLog(req.firebaseAuth, {
+      if (appliedOptForLog) {
+        await wpFsWriteSyncLog(auth, {
           websiteId: appliedOptForLog.websiteId,
           channel:
             appliedOptForLog.entityType === 'product' ||
@@ -2139,23 +2649,61 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         }).catch(() => {});
       }
       res.status(500).json({ error: msg });
+    } finally {
+      applyInFlight.delete(inFlightKey);
     }
   });
 
   app.post('/api/wordpress/rollback', requireFirebaseAuth, aiLimiter, async (req, res) => {
-    try {
-      const { optimizationId } = req.body as { optimizationId?: string };
-      if (!optimizationId) {
-        res.status(400).json({ error: 'optimizationId is required.' });
-        return;
-      }
+    if (!wpLivePublishingEnabled) {
+      res.status(503).json({
+        error:
+          'Live WordPress rollback is temporarily disabled until server-authoritative audit storage is configured. Generating, editing, per-field approval decisions, and advisory recommendations remain active.',
+        code: 'LIVE_PUBLISHING_DISABLED',
+      });
+      return;
+    }
 
-      const auth = req.firebaseAuth!;
-      const opt = await fsGetDoc<{
+    const auth = req.firebaseAuth!;
+    const { optimizationId } = (req.body || {}) as { optimizationId?: string };
+    if (!optimizationId || typeof optimizationId !== 'string') {
+      res.status(400).json({ error: 'optimizationId is required.' });
+      return;
+    }
+
+    const inFlightKey = `${auth.uid}:${optimizationId}`;
+    const pendingRecon = reconciliationRequired.get(inFlightKey);
+    if (pendingRecon) {
+      res.status(409).json({
+        error: `This optimization requires live reconciliation after a prior partial ${pendingRecon.operation} before rollback or retry.`,
+        code: 'RECONCILIATION_REQUIRED',
+        reconciliationRequired: true,
+        appliedFields: pendingRecon.fields,
+      });
+      return;
+    }
+
+    if (rollbackInFlight.has(inFlightKey)) {
+      res.status(409).json({
+        error: 'A rollback request for this optimization is already in progress.',
+        code: 'ROLLBACK_IN_PROGRESS',
+      });
+      return;
+    }
+
+    rollbackInFlight.add(inFlightKey);
+    try {
+      const opt = await wpFsGetDoc<{
+        ownerId: string;
         websiteId: string;
         remoteId: number;
         entityType: WpEntityType | 'url';
+        targetUrl?: string;
+        targetKeyword?: string;
         status: string;
+        appliedFields?: WritableOptimizationFieldKey[];
+        appliedSnapshot?: Partial<Record<WritableOptimizationFieldKey, string>>;
+        optimizedDraft: OptimizationDraftFields;
         originalSnapshot: {
           title?: string;
           seoTitle?: string;
@@ -2170,52 +2718,182 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         res.status(404).json({ error: 'Optimization record not found.' });
         return;
       }
+      if (opt.ownerId !== auth.uid) {
+        res.status(403).json({ error: 'You do not have permission to roll back this optimization.' });
+        return;
+      }
       if (opt.status !== 'applied') {
         res.status(400).json({ error: 'Only applied optimizations can be rolled back.' });
         return;
       }
-      if (opt.entityType === 'url' || !opt.remoteId) {
+      if (opt.entityType === 'url' || !opt.remoteId || opt.remoteId <= 0) {
         res.status(400).json({ error: 'Cannot roll back URL-only draft without remote WordPress ID.' });
         return;
       }
 
-      const conn = await fsGetDoc<{
+      if (
+        !Array.isArray(opt.appliedFields) ||
+        opt.appliedFields.length === 0 ||
+        !opt.appliedSnapshot ||
+        typeof opt.appliedSnapshot !== 'object'
+      ) {
+        res.status(400).json({
+          error:
+            'Rollback blocked: this applied record does not contain verified appliedFields and pre-apply snapshot data.',
+          code: 'UNSAFE_LEGACY_ROLLBACK',
+        });
+        return;
+      }
+
+      const restoreDraft: Partial<Record<WritableOptimizationFieldKey, string>> = {};
+      const allowEmptyFields: WritableOptimizationFieldKey[] = [];
+      for (const field of opt.appliedFields) {
+        if (
+          !(field in opt.appliedSnapshot) ||
+          typeof opt.appliedSnapshot[field] !== 'string'
+        ) {
+          res.status(400).json({
+            error: `Rollback blocked: verified pre-apply value for "${field}" is missing.`,
+            code: 'MISSING_PREAPPLY_VALUE',
+          });
+          return;
+        }
+        const exactVal = opt.appliedSnapshot[field]!;
+        restoreDraft[field] = exactVal;
+        if (!exactVal.trim()) {
+          allowEmptyFields.push(field);
+        }
+      }
+
+      const conn = await wpFsGetDoc<{
+        ownerId?: string;
         siteUrl: string;
         encryptedSecrets: string;
         seoPlugin: DetectedSeoPlugin;
       }>(auth.idToken, 'wpConnections', opt.websiteId);
 
-      if (!conn || !conn.encryptedSecrets) {
+      if (!conn || !conn.encryptedSecrets || (conn.ownerId && conn.ownerId !== auth.uid)) {
         res.status(404).json({ error: 'WordPress connection not found.' });
         return;
       }
 
-      const secrets = decryptSecrets<WpSecrets>(conn.encryptedSecrets);
-      const rollbackRes = await pushChangeToWordPress({
+      const seoPlugin: DetectedSeoPlugin = conn.seoPlugin || 'none';
+      const secrets = wpDecryptSecrets<WpSecrets>(conn.encryptedSecrets);
+
+      // Verify current live WordPress values still match the applied draft values (never overwrite newer edits)
+      const remoteSnap = await wpFetchRemoteSnapshot({
         siteUrl: conn.siteUrl,
         secrets,
-        seoPlugin: conn.seoPlugin || 'none',
+        seoPlugin,
         entityType: opt.entityType,
         remoteId: opt.remoteId,
-        draft: opt.originalSnapshot,
+        expectedTargetUrl: opt.targetUrl,
       });
 
-      await fsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
-        status: 'rolled_back',
+      for (const field of opt.appliedFields) {
+        if (!remoteSnap.known[field]) {
+          res.status(409).json({
+            error: `Rollback blocked: cannot verify current live WordPress value for "${field}" before restoring.`,
+            code: 'REMOTE_VALUE_UNVERIFIED',
+          });
+          return;
+        }
+        const liveVal = remoteSnap.values[field] ?? '';
+        const expectedAppliedVal = getDraftFieldValue(field, opt.optimizedDraft, opt.targetKeyword);
+        const stillMatchesApplied =
+          expectedAppliedVal.trim().length > 0 &&
+          isFieldNoChangeRequired({
+            field,
+            originalValue: liveVal,
+            recommendedValue: expectedAppliedVal,
+            originalSource: 'wp_entity_title',
+          });
+        if (!stillMatchesApplied) {
+          res.status(409).json({
+            error: `Rollback blocked: live WordPress value for "${field}" was modified after the original apply. Reconcile manually on WordPress before restoring.`,
+            code: 'REMOTE_CONTENT_DRIFT',
+          });
+          return;
+        }
+      }
+
+      const rollbackRes = await wpPushChange({
+        siteUrl: conn.siteUrl,
+        secrets,
+        seoPlugin,
+        entityType: opt.entityType,
+        remoteId: opt.remoteId,
+        allowEmptyFields,
+        draft: restoreDraft,
       });
 
-      await fsWriteSyncLog(auth, {
+      const unverifiedRestore = opt.appliedFields.filter(
+        (f) => !rollbackRes.updatedKeys.includes(f)
+      );
+      if (!rollbackRes.updated || unverifiedRestore.length > 0) {
+        reconciliationRequired.set(inFlightKey, {
+          operation: 'rollback',
+          fields: rollbackRes.updatedKeys,
+          failedAt: new Date().toISOString(),
+          reason: `Unverified remote rollback response for: ${unverifiedRestore.join(', ') || 'all fields'}.`,
+        });
+        res.status(502).json({
+          error: `WordPress rollback response could not be verified for (${unverifiedRestore.join(', ') || opt.appliedFields.join(', ')}). Reconcile live WordPress state before retrying.`,
+          code: 'REMOTE_RESPONSE_UNVERIFIED',
+          reconciliationRequired: true,
+        });
+        return;
+      }
+
+      try {
+        await wpFsUpdateDoc(auth.idToken, 'seoOptimizations', optimizationId, {
+          status: 'rolled_back',
+        });
+      } catch (persistErr) {
+        const persistMsg = persistErr instanceof Error ? persistErr.message : String(persistErr);
+        const failedAt = new Date().toISOString();
+        reconciliationRequired.set(inFlightKey, {
+          operation: 'rollback',
+          fields: opt.appliedFields,
+          failedAt,
+          reason: persistMsg.slice(0, 200),
+        });
+        await wpFsWriteSyncLog(auth, {
+          websiteId: opt.websiteId,
+          channel: 'wordpress',
+          action: `Partial rollback outcome #${opt.remoteId}`,
+          status: 'error',
+          detail: `Remote rollback succeeded (${opt.appliedFields.join(', ')}), but Firestore status update failed: ${persistMsg.slice(0, 350)}`,
+        }).catch(() => {});
+        res.status(500).json({
+          error:
+            'WordPress restored the original values, but updating the optimization status in Firestore failed. Reconcile before retrying.',
+          code: 'PARTIAL_REMOTE_ROLLBACK_RECONCILIATION_REQUIRED',
+          partialRemoteRollback: true,
+          reconciliationRequired: true,
+          restoredFields: opt.appliedFields,
+        });
+        return;
+      }
+
+      await wpFsWriteSyncLog(auth, {
         websiteId: opt.websiteId,
         channel: 'wordpress',
-        action: `Rollback optimization #${opt.remoteId}`,
+        action: `Rollback fields (${opt.appliedFields.join(', ')}) #${opt.remoteId}`,
         status: 'warning',
-        detail: `Restored original snapshot: ${rollbackRes.detail}`,
+        detail: `Restored verified pre-apply snapshot: ${rollbackRes.detail}`,
       });
 
-      res.json({ ok: true, detail: rollbackRes.detail });
+      res.json({
+        ok: true,
+        detail: rollbackRes.detail,
+        restoredFields: opt.appliedFields,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Rollback failed.';
       res.status(500).json({ error: msg });
+    } finally {
+      rollbackInFlight.delete(inFlightKey);
     }
   });
 

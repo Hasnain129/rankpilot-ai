@@ -193,7 +193,69 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidSeoOptimization(data) {
+    function isValidFieldApprovals(m) {
+      return m is map
+        && m.size() <= 10
+        && m.keys().hasOnly(['title', 'focusKeyword', 'seoTitle', 'seoDescription', 'shortDescription', 'description', 'headings', 'imageAlt', 'internalLinks', 'faqSchema'])
+        && m.values().hasOnly(['pending', 'approved', 'rejected']);
+    }
+
+    function isValidOriginalSnapshotSources(m) {
+      return m is map
+        && m.size() <= 6
+        && m.keys().hasOnly(['title', 'focusKeyword', 'seoTitle', 'seoDescription', 'shortDescription', 'description'])
+        && m.values().hasOnly([
+          'wp_entity_title',
+          'wp_entity_content',
+          'wp_entity_excerpt',
+          'rank_math_meta',
+          'yoast_meta',
+          'html_h1',
+          'html_title',
+          'html_meta_description',
+          'html_body_excerpt',
+          'known_empty',
+          'unavailable'
+        ]);
+    }
+
+    function isSuggestionList8(arr) {
+      return arr is list
+        && arr.size() <= 8
+        && (arr.size() <= 0 || (arr[0] is string && arr[0].size() <= 500))
+        && (arr.size() <= 1 || (arr[1] is string && arr[1].size() <= 500))
+        && (arr.size() <= 2 || (arr[2] is string && arr[2].size() <= 500))
+        && (arr.size() <= 3 || (arr[3] is string && arr[3].size() <= 500))
+        && (arr.size() <= 4 || (arr[4] is string && arr[4].size() <= 500))
+        && (arr.size() <= 5 || (arr[5] is string && arr[5].size() <= 500))
+        && (arr.size() <= 6 || (arr[6] is string && arr[6].size() <= 500))
+        && (arr.size() <= 7 || (arr[7] is string && arr[7].size() <= 500));
+    }
+
+    function isValidOptimizedDraft(m) {
+      return m is map
+        && m.size() <= 7
+        && m.keys().hasOnly(['title', 'seoTitle', 'seoDescription', 'shortDescription', 'description', 'headingSuggestions', 'imageAltSuggestions'])
+        && (!('title' in m) || (m.title is string && m.title.size() <= 500))
+        && (!('seoTitle' in m) || (m.seoTitle is string && m.seoTitle.size() <= 500))
+        && (!('seoDescription' in m) || (m.seoDescription is string && m.seoDescription.size() <= 1000))
+        && (!('shortDescription' in m) || (m.shortDescription is string && m.shortDescription.size() <= 6000))
+        && (!('description' in m) || (m.description is string && m.description.size() <= 30000))
+        && (!('headingSuggestions' in m) || isSuggestionList8(m.headingSuggestions))
+        && (!('imageAltSuggestions' in m) || isSuggestionList8(m.imageAltSuggestions));
+    }
+
+    function isApprovalInvalidatedForDraftDiff(fa, draftDiff) {
+      return (!('title' in draftDiff) || fa.get('title', 'pending') != 'approved')
+        && (!('seoTitle' in draftDiff) || fa.get('seoTitle', 'pending') != 'approved')
+        && (!('seoDescription' in draftDiff) || fa.get('seoDescription', 'pending') != 'approved')
+        && (!('shortDescription' in draftDiff) || fa.get('shortDescription', 'pending') != 'approved')
+        && (!('description' in draftDiff) || fa.get('description', 'pending') != 'approved')
+        && (!('headingSuggestions' in draftDiff) || fa.get('headings', 'pending') != 'approved')
+        && (!('imageAltSuggestions' in draftDiff) || fa.get('imageAlt', 'pending') != 'approved');
+    }
+
+    function isValidSeoOptimizationCreate(data) {
       return isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.websiteId)
@@ -201,17 +263,58 @@ service cloud.firestore {
         && data.remoteId is int && data.remoteId >= 0 && data.remoteId <= 2000000000
         && data.entityType in ['product', 'category', 'page', 'post', 'url']
         && isStr(data.targetUrl, 4, 500)
-        && (!('targetKeyword' in data) || isStr(data.targetKeyword, 0, 200))
-        && data.status in ['pending_review', 'approved', 'rejected', 'applied', 'rolled_back']
+        && (!('targetKeyword' in data) || (data.targetKeyword is string && data.targetKeyword.size() <= 200))
+        && data.status == 'pending_review'
         && data.originalSnapshot is map
-        && data.optimizedDraft is map
+        && data.originalSnapshot.size() <= 10
+        && (!('originalSnapshotSources' in data) || isValidOriginalSnapshotSources(data.originalSnapshotSources))
+        && isValidOptimizedDraft(data.optimizedDraft)
         && data.internalLinksSuggested is list && data.internalLinksSuggested.size() <= 10 && (data.internalLinksSuggested.size() == 0 || data.internalLinksSuggested[0] is map)
-        && (!('faqSchemaJson' in data) || isStr(data.faqSchemaJson, 0, 12000))
-        && (!('aiNotes' in data) || isStr(data.aiNotes, 0, 2000))
-        && (!('verifiedScore' in data) || (data.verifiedScore is int && data.verifiedScore >= 0 && data.verifiedScore <= 100))
-        && (!('appliedAt' in data) || isStr(data.appliedAt, 0, 64))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && (!('faqSchemaJson' in data) || (data.faqSchemaJson is string && data.faqSchemaJson.size() <= 12000))
+        && (!('aiNotes' in data) || (data.aiNotes is string && data.aiNotes.size() <= 2000))
+        && (!('fieldApprovals' in data) || isValidFieldApprovals(data.fieldApprovals))
+        && (!('approvalRevision' in data) || data.approvalRevision == 1)
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSeoOptimizationDraftPatch(inc, ext, changed) {
+      return ext.ownerId == request.auth.uid
+        && inc.ownerId == request.auth.uid
+        && ext.status in ['pending_review', 'approved', 'rejected']
+        && inc.status in ['pending_review', 'approved', 'rejected']
+        && !('appliedFields' in inc)
+        && !('appliedSnapshot' in inc)
+        && !('appliedAt' in inc)
+        && !('verifiedScore' in inc)
+        && inc.updatedAt == request.time
+        && changed.hasOnly(['status', 'optimizedDraft', 'targetKeyword', 'faqSchemaJson', 'aiNotes', 'fieldApprovals', 'approvalRevision', 'updatedAt'])
+        && (!('fieldApprovals' in ext) || 'fieldApprovals' in inc)
+        && (!('fieldApprovals' in inc) || (inc.fieldApprovals is map && (!('fieldApprovals' in changed) || isValidFieldApprovals(inc.fieldApprovals))))
+        && (!('targetKeyword' in changed) || (
+          'targetKeyword' in inc
+          && inc.targetKeyword is string && inc.targetKeyword.size() <= 200
+          && (!('fieldApprovals' in inc) || inc.fieldApprovals.get('focusKeyword', 'pending') != 'approved')
+        ))
+        && (!('faqSchemaJson' in changed) || (
+          'faqSchemaJson' in inc
+          && inc.faqSchemaJson is string && inc.faqSchemaJson.size() <= 12000
+          && (!('fieldApprovals' in inc) || inc.fieldApprovals.get('faqSchema', 'pending') != 'approved')
+        ))
+        && (!('aiNotes' in changed) || ('aiNotes' in inc && inc.aiNotes is string && inc.aiNotes.size() <= 2000))
+        && (!('optimizedDraft' in changed) || (
+          'optimizedDraft' in inc
+          && isValidOptimizedDraft(inc.optimizedDraft)
+          && (!('fieldApprovals' in inc) || isApprovalInvalidatedForDraftDiff(inc.fieldApprovals, inc.optimizedDraft.diff(ext.optimizedDraft).affectedKeys()))
+        ))
+        && (
+          ('approvalRevision' in ext && 'approvalRevision' in inc && inc.approvalRevision is int && inc.approvalRevision <= 1000000 && inc.approvalRevision == ext.approvalRevision + 1) ||
+          (!('approvalRevision' in ext) && (!('approvalRevision' in inc) || inc.approvalRevision == 1))
+        );
+    }
+
+    function isValidSeoOptimizationUpdate(inc, ext) {
+      return isValidSeoOptimizationDraftPatch(inc, ext, inc.diff(ext).affectedKeys());
     }
 
     function isValidGscSnapshot(data) {
@@ -681,27 +784,13 @@ service cloud.firestore {
       allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
       allow create: if isValidId(optId)
         && isVerified()
-        && incoming().keys().hasAll(['ownerId', 'websiteId', 'remoteId', 'entityType', 'targetUrl', 'status', 'originalSnapshot', 'optimizedDraft', 'internalLinksSuggested', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['ownerId', 'websiteId', 'entityId', 'remoteId', 'entityType', 'targetUrl', 'targetKeyword', 'status', 'originalSnapshot', 'optimizedDraft', 'internalLinksSuggested', 'faqSchemaJson', 'aiNotes', 'verifiedScore', 'appliedAt', 'createdAt', 'updatedAt'])
-        && isValidSeoOptimization(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && ownsWebsite(incoming().websiteId);
+        && request.resource.data.keys().hasAll(['ownerId', 'websiteId', 'remoteId', 'entityType', 'targetUrl', 'status', 'originalSnapshot', 'optimizedDraft', 'internalLinksSuggested', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['ownerId', 'websiteId', 'entityId', 'remoteId', 'entityType', 'targetUrl', 'targetKeyword', 'status', 'originalSnapshot', 'originalSnapshotSources', 'optimizedDraft', 'internalLinksSuggested', 'faqSchemaJson', 'aiNotes', 'fieldApprovals', 'approvalRevision', 'createdAt', 'updatedAt'])
+        && isValidSeoOptimizationCreate(request.resource.data)
+        && ownsWebsite(request.resource.data.websiteId);
       allow update: if isValidId(optId)
         && isVerified()
-        && isValidSeoOptimization(incoming())
-        && existing().ownerId == request.auth.uid
-        && incoming().ownerId == existing().ownerId
-        && incoming().websiteId == existing().websiteId
-        && incoming().originalSnapshot == existing().originalSnapshot
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          (existing().status in ['pending_review', 'approved', 'rejected'] && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'optimizedDraft', 'targetKeyword', 'faqSchemaJson', 'aiNotes', 'updatedAt'])) ||
-          (existing().status == 'approved' && incoming().status == 'applied' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'appliedAt', 'updatedAt'])) ||
-          (existing().status == 'applied' && incoming().status == 'rolled_back' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['verifiedScore', 'updatedAt'])
-        );
+        && isValidSeoOptimizationUpdate(request.resource.data, resource.data);
       allow delete: if isValidId(optId) && isVerified() && existing().ownerId == request.auth.uid;
     }
 
