@@ -610,7 +610,7 @@ export async function generateGeminiContentWithFallback<T = undefined>(
     }
     if (totalBudgetMs !== undefined) {
       const remaining = totalBudgetMs - (Date.now() - startedAt);
-      if (remaining < MIN_GEMINI_DEADLINE_MS) {
+      if (remaining <= 0 || (modelIndex > 0 && remaining < MIN_GEMINI_DEADLINE_MS)) {
         break;
       }
     }
@@ -646,7 +646,7 @@ export async function generateGeminiContentWithFallback<T = undefined>(
       let callTimeoutMs = perCallTimeoutMs;
       if (totalBudgetMs !== undefined) {
         const remaining = totalBudgetMs - (Date.now() - startedAt);
-        if (remaining < MIN_GEMINI_DEADLINE_MS) {
+        if (remaining <= 0 || ((modelIndex > 0 || attempt > 1) && remaining < MIN_GEMINI_DEADLINE_MS)) {
           break;
         }
         callTimeoutMs = Math.max(MIN_GEMINI_DEADLINE_MS, Math.min(perCallTimeoutMs, remaining));

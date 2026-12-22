@@ -13,6 +13,7 @@ import {
   where,
   setDoc,
   updateDoc,
+  deleteDoc,
   deleteField,
   serverTimestamp,
 } from 'firebase/firestore';
@@ -76,9 +77,12 @@ async function expectAllowed(label: string, promise: Promise<unknown>) {
  * Run with Firebase Emulator:
  *   firebase emulators:exec --only firestore --project demo-rankpilot-rules-test "npx tsx firestore.rules.test.ts"
  */
+import { assertIsolatedEmulatorEnv } from './scripts/emulatorGuard.ts';
+
 async function runTests() {
+  const { projectId } = assertIsolatedEmulatorEnv();
   const testEnv: RulesTestEnvironment = await initializeTestEnvironment({
-    projectId: process.env.GCLOUD_PROJECT || 'demo-rankpilot-rules-test',
+    projectId,
     firestore: {
       rules: readFileSync('firestore.rules', 'utf8'),
     },
@@ -991,7 +995,328 @@ async function runTests() {
       }
     );
 
-    console.log('\nAll 29 Firestore security test groups (Dirty Dozen + On-Page SEO Hardening) passed.');
+    await runStep('30', 'Articles Collection Access Control, Ownership & Revision Validation', async () => {
+      const validArticle = {
+        ownerId: 'user_a',
+        websiteId: 'web_a',
+        title: 'Complete Technical SEO Guide',
+        primaryKeyword: 'technical seo guide',
+        secondaryKeywords: ['crawl budget'],
+        configuration: {
+          websiteId: 'web_a',
+          primaryKeyword: 'technical seo guide',
+          secondaryKeywords: ['crawl budget'],
+          topic: 'Technical SEO',
+          targetAudience: 'Site owners',
+          country: 'US',
+          language: 'en',
+          searchIntent: 'informational',
+          tone: 'professional',
+          articleType: 'how_to_guide',
+          targetWordCount: 1500,
+        },
+        brief: null,
+        outline: null,
+        content: '# Complete Technical SEO Guide\n\nHelpful overview.',
+        seoMetadata: {
+          seoTitle: 'Technical SEO Guide',
+          metaDescription: 'Learn technical SEO basics.',
+          slug: 'technical-seo-guide',
+          focusKeyword: 'technical seo guide',
+          suggestedExcerpt: '',
+          relatedKeywords: [],
+          faqs: [],
+        },
+        seoAnalysis: { overallScore: 72, wordCount: 5, readingTimeMinutes: 1 },
+        wordCount: 5,
+        status: 'draft',
+        revision: 1,
+        generationProgress: { state: 'idle', completedSections: 0, totalSections: 0 },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await expectAllowed(
+        'verified owner creates valid article linked to owned website',
+        setDoc(doc(userA, 'articles/art_test_1'), validArticle)
+      );
+      await expectAllowed(
+        'verified owner creates standalone article with websiteId null',
+        setDoc(doc(userA, 'articles/art_test_standalone'), {
+          ...validArticle,
+          websiteId: null,
+          configuration: { ...validArticle.configuration, websiteId: null },
+        })
+      );
+      await expectAllowed('verified owner reads own article', getDoc(doc(userA, 'articles/art_test_1')));
+      await expectAllowed(
+        'verified owner increments revision on update',
+        updateDoc(doc(userA, 'articles/art_test_1'), {
+          title: 'Updated Guide Title',
+          revision: 2,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectDenied(
+        'cross-tenant userB cannot read userA article',
+        getDoc(doc(userB, 'articles/art_test_1'))
+      );
+      await expectDenied(
+        'cross-tenant userB cannot update userA article',
+        updateDoc(doc(userB, 'articles/art_test_1'), {
+          title: 'Tampered',
+          revision: 3,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectDenied(
+        'userB cannot create article linking userA websiteId',
+        setDoc(doc(userB, 'articles/art_cross_site'), {
+          ...validArticle,
+          ownerId: 'user_b',
+          websiteId: 'web_a',
+        })
+      );
+      await expectDenied(
+        'unverified user cannot create article',
+        setDoc(doc(userUnverified, 'articles/art_unverified'), {
+          ...validArticle,
+          ownerId: 'user_unverified',
+          websiteId: null,
+        })
+      );
+      await expectDenied('anon cannot read article', getDoc(doc(anon, 'articles/art_test_1')));
+      await expectDenied(
+        'owner cannot skip revision increment on update',
+        updateDoc(doc(userA, 'articles/art_test_1'), {
+          title: 'Skipped rev',
+          revision: 2,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectDenied(
+        'owner cannot inject unauthorized shadow field',
+        updateDoc(doc(userA, 'articles/art_test_1'), {
+          isAdmin: true,
+          revision: 3,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectAllowed('verified owner deletes own article', deleteDoc(doc(userA, 'articles/art_test_1')));
+    });
+
+    await runStep('31', 'Content Calendar Items Access Control, Linked Ownership & Revision Validation', async () => {
+      const validCalItem = {
+        ownerId: 'user_a',
+        websiteId: 'web_a',
+        title: 'Technical SEO Audit Checklist for Ecommerce',
+        description: 'Step-by-step technical audit editorial plan.',
+        primaryKeyword: 'ecommerce technical seo checklist',
+        secondaryKeywords: ['crawl budget', 'canonical tags'],
+        contentType: 'how_to_guide',
+        targetWordCount: 1800,
+        language: 'en',
+        country: 'US',
+        searchIntent: 'informational',
+        priority: 'High',
+        status: 'Planned',
+        plannedDate: '2026-04-15',
+        deadlineDate: '2026-04-18',
+        editorialNotes: 'Include internal links to key guides.',
+        clusterName: 'Technical SEO',
+        origin: 'manual',
+        sourceNotice: '',
+        linkedArticleId: 'art_test_standalone',
+        linkedArticleTitle: 'Complete Technical SEO Guide',
+        linkedArticleStatus: 'draft',
+        linkedArticleSeoScore: 72,
+        linkedArticleWordCount: 5,
+        revision: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await expectAllowed(
+        'verified owner creates valid calendar item linked to owned website & owned article',
+        setDoc(doc(userA, 'contentCalendarItems/cal_test_1'), validCalItem)
+      );
+      await expectAllowed(
+        'verified owner reads own calendar item',
+        getDoc(doc(userA, 'contentCalendarItems/cal_test_1'))
+      );
+      await expectAllowed(
+        'verified owner updates calendar item with exact +1 revision',
+        updateDoc(doc(userA, 'contentCalendarItems/cal_test_1'), {
+          status: 'In Review',
+          plannedDate: '2026-04-20',
+          revision: 2,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectDenied(
+        'cross-tenant userB cannot read userA calendar item',
+        getDoc(doc(userB, 'contentCalendarItems/cal_test_1'))
+      );
+      await expectDenied(
+        'userB cannot create calendar item referencing userA website',
+        setDoc(doc(userB, 'contentCalendarItems/cal_cross_site'), {
+          ...validCalItem,
+          ownerId: 'user_b',
+          websiteId: 'web_a',
+          linkedArticleId: null,
+          linkedArticleTitle: '',
+          linkedArticleStatus: null,
+          linkedArticleSeoScore: null,
+          linkedArticleWordCount: null,
+        })
+      );
+      await expectDenied(
+        'userB cannot create calendar item linking userA article',
+        setDoc(doc(userB, 'contentCalendarItems/cal_cross_art'), {
+          ...validCalItem,
+          ownerId: 'user_b',
+          websiteId: null,
+          linkedArticleId: 'art_test_standalone',
+        })
+      );
+      await expectDenied(
+        'unverified user cannot create calendar item',
+        setDoc(doc(userUnverified, 'contentCalendarItems/cal_unverified'), {
+          ...validCalItem,
+          ownerId: 'user_unverified',
+          websiteId: null,
+          linkedArticleId: null,
+          linkedArticleTitle: '',
+          linkedArticleStatus: null,
+          linkedArticleSeoScore: null,
+          linkedArticleWordCount: null,
+        })
+      );
+      await expectDenied('anon cannot read calendar item', getDoc(doc(anon, 'contentCalendarItems/cal_test_1')));
+      await expectDenied(
+        'owner cannot skip revision increment on calendar update',
+        updateDoc(doc(userA, 'contentCalendarItems/cal_test_1'), {
+          status: 'Approved',
+          revision: 2,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await expectAllowed('verified owner deletes own calendar item', deleteDoc(doc(userA, 'contentCalendarItems/cal_test_1')));
+    });
+
+    await runStep('32', 'Article Workflow Fields, Immutable Revisions & Editorial Comments', async () => {
+      const workflowArticle = {
+        ownerId: 'user_a',
+        websiteId: 'web_a',
+        title: 'Editorial Workflow Guide',
+        primaryKeyword: 'editorial workflow',
+        secondaryKeywords: ['content governance'],
+        configuration: {
+          primaryKeyword: 'editorial workflow',
+          language: 'en',
+          targetWordCount: 1500,
+        },
+        brief: null,
+        outline: null,
+        content: '# Editorial Workflow Guide\n\nContent draft body.',
+        seoMetadata: {
+          seoTitle: 'Editorial Workflow Guide',
+          metaDescription: 'Complete guide to SEO editorial workflow.',
+          slug: 'editorial-workflow-guide',
+          focusKeyword: 'editorial workflow',
+        },
+        seoAnalysis: { overallScore: 82 },
+        wordCount: 7,
+        status: 'completed',
+        generationProgress: { completedSections: 1, totalSections: 1 },
+        revision: 1,
+        editorialStatus: 'Ready for Review',
+        latestRevisionNumber: 1,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      await expectAllowed(
+        'verified owner creates article with valid workflow status',
+        setDoc(doc(userA, 'articles/art_workflow_1'), workflowArticle)
+      );
+      await expectDenied(
+        'invalid editorialStatus rejected on article create',
+        setDoc(doc(userA, 'articles/art_workflow_bad'), {
+          ...workflowArticle,
+          editorialStatus: 'AutonomousPublish',
+        })
+      );
+
+      const validRevision = {
+        ownerId: 'user_a',
+        articleId: 'art_workflow_1',
+        websiteId: 'web_a',
+        revisionNumber: 1,
+        articleRevision: 1,
+        changeType: 'initial',
+        changeSummary: 'Initial snapshot',
+        contentHash: 'abc123',
+        actorUid: 'user_a',
+        actorEmail: 'user_a@example.com',
+        editorialStatus: 'Ready for Review',
+        title: 'Editorial Workflow Guide',
+        primaryKeyword: 'editorial workflow',
+        secondaryKeywords: ['content governance'],
+        content: '# Editorial Workflow Guide',
+        seoMetadata: { seoTitle: 'Editorial Workflow Guide', slug: 'editorial-workflow-guide' },
+        wordCount: 3,
+        seoScore: 82,
+        restoredFromRevisionId: null,
+        createdAt: serverTimestamp(),
+      };
+
+      await expectAllowed(
+        'verified owner creates immutable article revision snapshot',
+        setDoc(doc(userA, 'articleRevisions/rev_test_1'), validRevision)
+      );
+      await expectDenied(
+        'immutable article revision cannot be modified once created',
+        updateDoc(doc(userA, 'articleRevisions/rev_test_1'), {
+          changeSummary: 'Tampered history',
+        })
+      );
+      await expectDenied(
+        'cross-tenant userB cannot read or create revision on userA article',
+        setDoc(doc(userB, 'articleRevisions/rev_cross'), {
+          ...validRevision,
+          ownerId: 'user_b',
+          actorUid: 'user_b',
+          articleId: 'art_workflow_1',
+        })
+      );
+
+      const validComment = {
+        ownerId: 'user_a',
+        articleId: 'art_workflow_1',
+        authorUid: 'user_a',
+        authorEmail: 'user_a@example.com',
+        kind: 'submit_review',
+        body: 'Ready for final editorial review.',
+        resultingStatus: 'Ready for Review',
+        createdAt: serverTimestamp(),
+      };
+
+      await expectAllowed(
+        'verified owner creates editorial comment',
+        setDoc(doc(userA, 'editorialComments/cmt_test_1'), validComment)
+      );
+      await expectDenied(
+        'editorial comment is immutable and rejects updates',
+        updateDoc(doc(userA, 'editorialComments/cmt_test_1'), { body: 'Edited audit note' })
+      );
+
+      await expectAllowed('owner cleans up comment', deleteDoc(doc(userA, 'editorialComments/cmt_test_1')));
+      await expectAllowed('owner cleans up revision', deleteDoc(doc(userA, 'articleRevisions/rev_test_1')));
+      await expectAllowed('owner cleans up workflow article', deleteDoc(doc(userA, 'articles/art_workflow_1')));
+    });
+
+    console.log('\nAll 32 Firestore security test groups (Dirty Dozen + On-Page SEO + Articles + Content Calendar + Content Management) passed.');
   } finally {
     await testEnv.cleanup();
   }

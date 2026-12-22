@@ -6,6 +6,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   BarChart2,
+  Bell,
   CheckCircle2,
   Gauge,
   Globe,
@@ -17,8 +18,15 @@ import {
 import { DualTrendChart, HorizontalBarList, ScoreRing } from '../components/charts/AnalyticsCharts';
 import { EmptyState, ErrorBanner, StatusText } from '../components/ui/DataState';
 import {
+  GSC_DEFAULT_DELAY_NOTE,
+  adaptLegacySnapshotToHistorical,
+  computePeriodDelta,
+} from '../lib/searchConsole';
+import {
   AiSeoRecommendation,
   AnalyticsSnapshot,
+  GscHistoricalSnapshot,
+  GscPerformanceAlert,
   GscSnapshot,
   NavSection,
   SeoAudit,
@@ -35,6 +43,8 @@ interface DashboardViewProps {
   siteCrawls: SiteCrawl[];
   seoOptimizations: SeoOptimization[];
   gscSnapshots: GscSnapshot[];
+  gscHistoricalSnapshots?: GscHistoricalSnapshot[];
+  gscPerformanceAlerts?: GscPerformanceAlert[];
   analyticsSnapshots: AnalyticsSnapshot[];
   trackedKeywords: TrackedKeyword[];
   technicalSnapshots: TechnicalSnapshot[];
@@ -52,6 +62,8 @@ export function DashboardView({
   siteCrawls,
   seoOptimizations,
   gscSnapshots,
+  gscHistoricalSnapshots = [],
+  gscPerformanceAlerts = [],
   analyticsSnapshots,
   trackedKeywords,
   technicalSnapshots,
@@ -69,6 +81,12 @@ export function DashboardView({
     const audits = seoAudits.filter((a) => scopeMatch(a.websiteId));
     const opts = seoOptimizations.filter((o) => scopeMatch(o.websiteId));
     const gscs = gscSnapshots.filter((g) => scopeMatch(g.websiteId));
+    const histGscs = gscHistoricalSnapshots.filter((g) => scopeMatch(g.websiteId));
+    const activeGscAlerts = gscPerformanceAlerts.filter(
+      (a) =>
+        scopeMatch(a.websiteId) &&
+        (a.status === 'unread' || a.status === 'read' || a.status === 'acknowledged')
+    );
     const ga4s = analyticsSnapshots.filter((a) => scopeMatch(a.websiteId));
     const kws = trackedKeywords.filter((k) => scopeMatch(k.websiteId));
     const techs = technicalSnapshots.filter((t) => scopeMatch(t.websiteId));
@@ -77,6 +95,7 @@ export function DashboardView({
     const latestCrawl = crawls[0] || null;
     const latestAudit = audits[0] || null;
     const latestGsc = gscs[0] || null;
+    const latestHistGsc = histGscs[0] || (latestGsc ? adaptLegacySnapshotToHistorical(latestGsc) : null);
     const latestGa4 = ga4s[0] || null;
     const latestMobileTech = techs.find((t) => t.strategy === 'mobile') || null;
     const latestDesktopTech = techs.find((t) => t.strategy === 'desktop') || null;
@@ -112,6 +131,8 @@ export function DashboardView({
       latestCrawl,
       latestAudit,
       latestGsc,
+      latestHistGsc,
+      activeGscAlerts,
       latestGa4,
       latestTech,
       latestMobileTech,
@@ -142,6 +163,8 @@ export function DashboardView({
     seoAudits,
     seoOptimizations,
     gscSnapshots,
+    gscHistoricalSnapshots,
+    gscPerformanceAlerts,
     analyticsSnapshots,
     trackedKeywords,
     technicalSnapshots,
@@ -150,16 +173,16 @@ export function DashboardView({
   ]);
 
   const gscTrendSeries = useMemo(() => {
-    if (!seoSummary.latestGsc || seoSummary.latestGsc.dailySeries.length === 0) return [];
-    return seoSummary.latestGsc.dailySeries.map((d) => ({
+    if (!seoSummary.latestHistGsc || seoSummary.latestHistGsc.dailySeries.length === 0) return [];
+    return seoSummary.latestHistGsc.dailySeries.map((d) => ({
       label: d.date.slice(5),
       primary: d.clicks,
       secondary: d.impressions,
     }));
-  }, [seoSummary.latestGsc]);
+  }, [seoSummary.latestHistGsc]);
 
   const ga4TopChannels = useMemo(() => {
-    if (!seoSummary.latestGa4 || seoSummary.latestGa4.trafficSources.length === 0) return [];
+    if (!seoSummary.latestGa4 || !seoSummary.latestGa4.trafficSources || seoSummary.latestGa4.trafficSources.length === 0) return [];
     return seoSummary.latestGa4.trafficSources.slice(0, 5).map((s) => ({
       label: s.channel,
       value: s.sessions,
@@ -227,26 +250,42 @@ export function DashboardView({
     });
   }
 
-  if (seoSummary.latestGsc) {
+  if (seoSummary.latestHistGsc) {
+    const g = seoSummary.latestHistGsc;
+    const clicksDelta = computePeriodDelta(g.totalClicks, g.prevClicks);
+    const imprDelta = computePeriodDelta(g.totalImpressions, g.prevImpressions);
+    const posDelta =
+      g.prevWeightedAvgPosition !== null && g.prevWeightedAvgPosition > 0 && g.weightedAvgPosition > 0
+        ? Number((g.prevWeightedAvgPosition - g.weightedAvgPosition).toFixed(1))
+        : null;
     kpis.push(
       {
         label: 'Google Search Clicks',
-        value: seoSummary.latestGsc.totalClicks.toLocaleString(),
-        sub: `${seoSummary.latestGsc.dateRangeStart} → ${seoSummary.latestGsc.dateRangeEnd}`,
+        value: g.totalClicks.toLocaleString(),
+        sub:
+          clicksDelta.pctDelta !== null
+            ? `${clicksDelta.pctDelta >= 0 ? '+' : ''}${clicksDelta.pctDelta.toFixed(1)}% vs prior · ${g.dateRangeStart} → ${g.dateRangeEnd}`
+            : `${g.dateRangeStart} → ${g.dateRangeEnd}`,
         icon: BarChart2,
         onClick: () => onNavigate('search-console'),
       },
       {
         label: 'Search Impressions',
-        value: seoSummary.latestGsc.totalImpressions.toLocaleString(),
-        sub: `GSC CTR ${seoSummary.latestGsc.avgCtr.toFixed(2)}%`,
+        value: g.totalImpressions.toLocaleString(),
+        sub:
+          imprDelta.pctDelta !== null
+            ? `Weighted CTR ${g.weightedCtr.toFixed(2)}% · ${imprDelta.pctDelta >= 0 ? '+' : ''}${imprDelta.pctDelta.toFixed(1)}% impr`
+            : `Weighted CTR ${g.weightedCtr.toFixed(2)}%`,
         icon: Globe,
         onClick: () => onNavigate('search-console'),
       },
       {
-        label: 'Avg Search Position',
-        value: `#${seoSummary.latestGsc.avgPosition.toFixed(1)}`,
-        sub: 'GSC Verified Average',
+        label: 'Weighted Avg Position',
+        value: g.weightedAvgPosition > 0 ? `#${g.weightedAvgPosition.toFixed(1)}` : '—',
+        sub:
+          posDelta !== null
+            ? `${posDelta >= 0 ? `+${posDelta}` : posDelta} rank vs prior`
+            : 'Impression-weighted GSC avg',
         icon: Target,
         onClick: () => onNavigate('search-console'),
       }
@@ -291,13 +330,16 @@ export function DashboardView({
     });
   }
 
-  const showGscChart = gscTrendSeries.length > 0 && seoSummary.latestGsc !== null;
+  const showGscChart = gscTrendSeries.length > 0 && seoSummary.latestHistGsc !== null;
   const showHealthPanel =
     seoSummary.healthScore > 0 || seoSummary.latestTech !== null || ga4TopChannels.length > 0;
   const showMoversPanel = seoSummary.movingKws.length > 0;
   const showRecsPanel = seoSummary.openRecs.length > 0;
-  const showTopPagesPanel = Boolean(seoSummary.latestGsc && seoSummary.latestGsc.topPages.length > 0);
+  const showTopPagesPanel = Boolean(
+    seoSummary.latestHistGsc && seoSummary.latestHistGsc.topPages.length > 0
+  );
   const showAuditFindingsPanel = auditFindings.length > 0;
+  const showAlertsStrip = seoSummary.activeGscAlerts.length > 0;
 
   const hasAnyVerifiedTelemetry =
     kpis.length > 0 ||
@@ -306,7 +348,8 @@ export function DashboardView({
     showMoversPanel ||
     showRecsPanel ||
     showTopPagesPanel ||
-    showAuditFindingsPanel;
+    showAuditFindingsPanel ||
+    showAlertsStrip;
 
   return (
     <div className="space-y-6">
@@ -411,10 +454,35 @@ export function DashboardView({
             </section>
           )}
 
+          {/* Active Search Console Performance Alerts Notice Strip */}
+          {showAlertsStrip && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs dark:border-amber-900/60 dark:bg-amber-950/30">
+              <div className="flex items-start gap-2.5">
+                <Bell className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <div>
+                  <span className="font-semibold text-amber-900 dark:text-amber-200">
+                    {seoSummary.activeGscAlerts.length} active Search Console alert
+                    {seoSummary.activeGscAlerts.length === 1 ? '' : 's'}
+                  </span>
+                  <span className="ml-2 text-amber-800 dark:text-amber-300">
+                    {seoSummary.activeGscAlerts[0]?.title}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('search-console')}
+                className="font-medium text-amber-900 underline underline-offset-2 hover:text-amber-700 dark:text-amber-200 dark:hover:text-amber-100"
+              >
+                Review GSC Alerts
+              </button>
+            </div>
+          )}
+
           {/* GSC Chart + Site Health & GA4 Channels */}
           {(showGscChart || showHealthPanel) && (
             <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              {showGscChart && seoSummary.latestGsc && (
+              {showGscChart && seoSummary.latestHistGsc && (
                 <div
                   className={`${
                     showHealthPanel ? 'lg:col-span-8' : 'lg:col-span-12'
@@ -423,10 +491,10 @@ export function DashboardView({
                   <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        Organic Clicks &amp; Search Impressions ({seoSummary.latestGsc.dailySeries.length}d)
+                        Organic Clicks &amp; Search Impressions ({seoSummary.latestHistGsc.dailySeries.length}d)
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Verified Search Console stream for {seoSummary.latestGsc.propertyUrl}
+                        Verified Search Console stream for {seoSummary.latestHistGsc.propertyUrl} · {GSC_DEFAULT_DELAY_NOTE}
                       </p>
                     </div>
                     <StatusText label="GSC Verified" tone="success" />
@@ -648,7 +716,7 @@ export function DashboardView({
                 </div>
               )}
 
-              {showTopPagesPanel && seoSummary.latestGsc && (
+              {showTopPagesPanel && seoSummary.latestHistGsc && (
                 <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
                   <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
                     <h2 className="font-display text-sm font-semibold">Top Search Pages (GSC)</h2>
@@ -661,7 +729,7 @@ export function DashboardView({
                     </button>
                   </div>
                   <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                    {seoSummary.latestGsc.topPages.slice(0, 5).map((p) => (
+                    {seoSummary.latestHistGsc.topPages.slice(0, 5).map((p) => (
                       <div key={p.page} className="flex items-center justify-between gap-2 px-5 py-3 text-xs">
                         <span className="truncate font-mono text-[11px] text-slate-700 dark:text-slate-300">
                           {p.page}

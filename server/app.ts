@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import express from 'express';
-import * as cheerio from 'cheerio';
+import {
+  HTML_PARSE_MAX_BYTES,
+  loadSafeHtml,
+} from './safeHtml.ts';
 import { type GoogleGenAI, Type } from '@google/genai';
 import {
   GeminiClassifiedError,
@@ -19,15 +22,53 @@ import {
   fsCreateDoc,
   fsDeleteDoc,
   fsGetDoc,
+  fsGetDocWithMeta,
   fsQueryByOwner,
   fsQueryByOwnerPaginated,
   fsUpdateDoc,
   fsWriteSyncLog,
   getFirebaseConfig,
   getPublicFirebaseClientConfig,
+  isFirestoreConcurrencyMetadataError,
+  isFirestoreConflictError,
+  isValidFirestoreTimestamp,
   requireFirebaseAuth,
 } from './firebaseAuth.ts';
-import { decryptSecrets, encryptSecrets, hasDedicatedEncryptionKey } from './cryptoVault.ts';
+import {
+  FirebaseAdminError,
+  getFirebaseAdminStatus,
+  type FirebaseAdminRuntimeOptions,
+} from './firebaseAdmin.ts';
+import {
+  VaultError,
+  type VaultAadContext,
+  type VaultRuntimeOptions,
+  decryptSecrets,
+  decryptSecretsWithMeta,
+  encryptSecrets,
+  getCiphertextVersion,
+  hasDedicatedEncryptionKey,
+  isVaultConfigurationValid,
+  isVaultV2WritesFlagEnabled,
+} from './cryptoVault.ts';
+import {
+  WpCredentialStoreError,
+  type WpCredentialStorageRuntimeOptions,
+  deleteWebsiteServerAuthoritative,
+  disconnectAuthorizedConnection,
+  getWpCredentialStorageStatus,
+  preflightAuthoritativeMaintenanceForWrite,
+  readAuthorizedConnection,
+  resolveWpCredentialStorageMode,
+  saveAuthorizedConnection,
+  updateConnectionStatusAfterImport,
+} from './wpCredentialStore.ts';
+import {
+  CredentialMaintenanceError,
+  assertConfiguredMaintenanceAllowsWrites,
+  getCredentialMaintenanceStatus,
+  type CredentialMaintenanceOptions,
+} from './credentialMaintenance.ts';
 import {
   crawlEntireSite,
   inspectPageRaw,
@@ -75,18 +116,119 @@ import type {
   OriginalValueSource,
   WritableOptimizationFieldKey,
 } from '../src/types/index.ts';
+import {
+  type ArticleWriterDeps,
+  registerArticleWriterRoutes,
+} from './articleWriter.ts';
+import {
+  type ContentCalendarDeps,
+  registerContentCalendarRoutes,
+} from './contentCalendar.ts';
+import {
+  type ContentManagementDeps,
+  registerContentManagementRoutes,
+} from './contentManagement.ts';
+import {
+  type CopilotDeps,
+  registerCopilotRoutes,
+} from './copilot.ts';
+import {
+  type SearchConsoleDeps,
+  registerSearchConsoleRoutes,
+} from './searchConsole.ts';
+import {
+  type ContentRefreshDeps,
+  registerContentRefreshRoutes,
+} from './contentRefresh.ts';
+import {
+  type InternalLinkingDeps,
+  registerInternalLinkingRoutes,
+} from './internalLinking.ts';
+import {
+  type ContentGapDeps,
+  registerContentGapRoutes,
+} from './contentGap.ts';
 
-const rateBuckets = new Map<string, number[]>();
-function createRateLimiter(limit: number, windowMs: number, scope = 'default') {
+// Process-local sliding-window rate limiter.
+// LIMITATION (Distributed Serverless / Vercel): Each warm serverless instance maintains its own
+// in-memory Map, and cold starts reset counters. For strict global enforcement across instances,
+// pair this layer with edge/distributed rate limiting (e.g., Vercel Firewall/WAF rules or
+// Upstash Redis / Vercel KV sliding-window counters) once approved for production.
+const MAX_RATE_BUCKETS = 3000;
+
+interface RateBucketEntry {
+  timestamps: number[];
+  expiresAt: number;
+}
+
+export function resolveTrustProxySetting(env: NodeJS.ProcessEnv = process.env): number | false {
+  const raw = env.TRUST_PROXY_HOPS;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (trimmed !== '') {
+      if (!/^[0-5]$/.test(trimmed)) {
+        return false;
+      }
+      const parsed = Number(trimmed);
+      return parsed === 0 ? false : parsed;
+    }
+  }
+  return env.VERCEL ? 1 : false;
+}
+
+export function resolveClientIp(req: express.Request): string {
+  // Rely on Express req.ip (derived safely using the configured `trust proxy` hop count)
+  // rather than blindly reading the client-controllable leftmost X-Forwarded-For entry.
+  const expressIp = typeof req.ip === 'string' ? req.ip.trim() : '';
+  if (expressIp) return expressIp;
+  const socketIp = typeof req.socket?.remoteAddress === 'string' ? req.socket.remoteAddress.trim() : '';
+  return socketIp || 'unknown';
+}
+
+export function pruneRateBuckets(
+  buckets: Map<string, RateBucketEntry>,
+  now: number,
+  maxBuckets = MAX_RATE_BUCKETS
+): void {
+  if (buckets.size <= maxBuckets) return;
+  for (const [k, entry] of buckets.entries()) {
+    if (entry.expiresAt <= now) {
+      buckets.delete(k);
+    }
+  }
+  // If still above cap after removing expired entries, evict oldest entries (insertion/LRU order)
+  // instead of wiping the entire Map and resetting active limiters globally.
+  while (buckets.size > maxBuckets) {
+    const oldestKey = buckets.keys().next().value;
+    if (oldestKey === undefined) break;
+    buckets.delete(oldestKey);
+  }
+}
+
+export function createRateLimiter(
+  limit: number,
+  windowMs: number,
+  scope = 'default',
+  options?: { buckets?: Map<string, RateBucketEntry>; maxBuckets?: number; nowFn?: () => number }
+) {
+  const buckets = options?.buckets ?? new Map<string, RateBucketEntry>();
+  const maxBuckets = options?.maxBuckets ?? MAX_RATE_BUCKETS;
+  const nowFn = options?.nowFn ?? Date.now;
+
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const ip = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+    const ip = resolveClientIp(req);
     const uid = req.firebaseAuth?.uid || ip;
     const key = `${scope}:${req.path}:${uid}`;
-    const now = Date.now();
-    const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < windowMs);
+    const now = nowFn();
+    const existing = buckets.get(key);
+    const recent = existing ? existing.timestamps.filter((ts) => now - ts < windowMs) : [];
     if (recent.length >= limit) {
-      const oldestRecent = recent[0] || now;
+      const oldestRecent = recent[0] ?? now;
+      const newestRecent = recent[recent.length - 1] ?? now;
       const retryAfterSeconds = Math.max(1, Math.ceil((oldestRecent + windowMs - now) / 1000));
+      // Refresh LRU position while keeping expiresAt anchored to the newest valid timestamp.
+      buckets.delete(key);
+      buckets.set(key, { timestamps: recent, expiresAt: newestRecent + windowMs });
       res.setHeader('Retry-After', String(retryAfterSeconds));
       res.status(429).json({
         error: 'Too many requests. Please wait a moment and try again.',
@@ -96,8 +238,10 @@ function createRateLimiter(limit: number, windowMs: number, scope = 'default') {
       return;
     }
     recent.push(now);
-    rateBuckets.set(key, recent);
-    if (rateBuckets.size > 3000) rateBuckets.clear();
+    const newestRecent = recent[recent.length - 1] ?? now;
+    buckets.delete(key);
+    buckets.set(key, { timestamps: recent, expiresAt: newestRecent + windowMs });
+    pruneRateBuckets(buckets, now, maxBuckets);
     next();
   };
 }
@@ -112,19 +256,30 @@ function isoDateDaysAgo(days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function stripHtmlToText(input: unknown, maxLen: number): string {
+export function stripHtmlToText(input: unknown, maxLen: number): string {
   const raw = String(input || '').trim();
   if (!raw) return '';
   if (!/[<>]/.test(raw)) {
     return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
   }
+  const boundedInput =
+    Buffer.byteLength(raw, 'utf8') > HTML_PARSE_MAX_BYTES.fragmentHtml
+      ? raw.slice(0, Math.min(raw.length, HTML_PARSE_MAX_BYTES.fragmentHtml))
+      : raw;
   try {
-    const $ = cheerio.load(raw);
+    const $ = loadSafeHtml(boundedInput, {
+      maxBytes: HTML_PARSE_MAX_BYTES.fragmentHtml,
+      label: 'HTML fragment',
+    });
     $('script, style, noscript, svg').remove();
     const text = $.text().replace(/\s+/g, ' ').trim();
     return text.slice(0, maxLen);
   } catch {
-    return raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+    return boundedInput
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, maxLen);
   }
 }
 
@@ -629,9 +784,17 @@ Rules:
 
 export interface WpApplyDeps {
   fsGetDoc?: typeof fsGetDoc;
+  fsGetDocWithMeta?: typeof fsGetDocWithMeta;
+  fsCreateDoc?: typeof fsCreateDoc;
   fsUpdateDoc?: typeof fsUpdateDoc;
+  fsDeleteDoc?: typeof fsDeleteDoc;
   fsWriteSyncLog?: typeof fsWriteSyncLog;
   decryptSecrets?: typeof decryptSecrets;
+  decryptSecretsWithMeta?: typeof decryptSecretsWithMeta;
+  encryptSecrets?: typeof encryptSecrets;
+  verifyWordPressConnection?: typeof verifyWordPressConnection;
+  importWordPressCatalog?: typeof importWordPressCatalog;
+  getFirebaseConfig?: typeof getFirebaseConfig;
   fetchRemoteEntitySnapshot?: typeof fetchRemoteEntitySnapshot;
   pushChangeToWordPress?: typeof pushChangeToWordPress;
   inspectPageRaw?: typeof inspectPageRaw;
@@ -650,6 +813,42 @@ export interface CreateAppOptions {
    * replaces user-token Firestore writes. Enabled only in isolated tests.
    */
   wpLivePublishingEnabled?: boolean;
+  /**
+   * Fail-closed migration activation gate. Default is `false` (or from
+   * VAULT_V2_WRITES_ENABLED env). Even when true, v2 writes remain gated
+   * behind valid CREDENTIALS_ENCRYPTION_KEY and server-authoritative storage prerequisites.
+   */
+  vaultV2WritesEnabled?: boolean;
+  /**
+   * Indicates whether server-authoritative credential storage prerequisites
+   * (Admin SDK + client write lock) are verified active. Remains false in
+   * production in Phase B; overridable only in isolated tests.
+   */
+  vaultServerAuthoritativeReady?: boolean;
+  /** Isolated test overrides for vault key configuration without mutating process.env. */
+  vaultRuntimeOptions?: VaultRuntimeOptions;
+  /** Isolated test overrides for Firebase Admin SDK status/config without mutating process.env. */
+  firebaseAdminRuntimeOptions?: FirebaseAdminRuntimeOptions;
+  /** Isolated test overrides for WordPress server-authoritative credential storage. */
+  wpCredentialStorageOptions?: WpCredentialStorageRuntimeOptions;
+  /** Isolated test overrides for durable credential maintenance state reporting/gating. */
+  maintenanceOptions?: CredentialMaintenanceOptions;
+  /** Isolated test overrides for AI Article Writer endpoints. */
+  articleDeps?: ArticleWriterDeps;
+  /** Isolated test overrides for SEO Content Calendar endpoints. */
+  calendarDeps?: ContentCalendarDeps;
+  /** Isolated test overrides for Content Management & Publishing Workflow endpoints. */
+  contentManagementDeps?: ContentManagementDeps;
+  /** Isolated test overrides for AI SEO Copilot endpoints. */
+  copilotDeps?: CopilotDeps;
+  /** Isolated test overrides for Phase 2.2 Search Console monitoring endpoints. */
+  searchConsoleDeps?: SearchConsoleDeps;
+  /** Isolated test overrides for Phase 3.1 Content Refresh Automation endpoints. */
+  contentRefreshDeps?: ContentRefreshDeps;
+  /** Isolated test overrides for Phase 3.2 Internal Linking Automation endpoints. */
+  internalLinkingDeps?: InternalLinkingDeps;
+  /** Isolated test overrides for Phase 3.3 Content Gap & Topical Authority endpoints. */
+  contentGapDeps?: ContentGapDeps;
 }
 
 export function isWpLivePublishingEnabled(options?: CreateAppOptions): boolean {
@@ -698,6 +897,7 @@ function hasRemoteFieldDrifted(params: {
 
 export function createApp(appOptions: CreateAppOptions = {}) {
   const app = express();
+  app.set('trust proxy', resolveTrustProxySetting());
   app.use(express.json({ limit: '2mb' }));
 
   const optimizeEndpointDeadlineMs = Math.max(
@@ -727,21 +927,116 @@ export function createApp(appOptions: CreateAppOptions = {}) {
   const diagnosticHourlyLimiter = createRateLimiter(8, 60 * 60_000, 'diag_hourly');
 
   const wpFsGetDoc = appOptions.wpApplyDeps?.fsGetDoc ?? fsGetDoc;
+  const wpFsGetDocWithMeta =
+    appOptions.wpApplyDeps?.fsGetDocWithMeta ??
+    (appOptions.wpApplyDeps?.fsGetDoc
+      ? async <T>(
+          idToken: string,
+          collectionPath: string,
+          docId: string,
+          signal?: AbortSignal
+        ) => {
+          const data = await wpFsGetDoc<T>(idToken, collectionPath, docId, signal);
+          return data ? { data, updateTime: '' } : null;
+        }
+      : fsGetDocWithMeta);
+  const wpFsCreateDoc = appOptions.wpApplyDeps?.fsCreateDoc ?? fsCreateDoc;
   const wpFsUpdateDoc = appOptions.wpApplyDeps?.fsUpdateDoc ?? fsUpdateDoc;
+  const wpFsDeleteDoc = appOptions.wpApplyDeps?.fsDeleteDoc ?? fsDeleteDoc;
   const wpFsWriteSyncLog = appOptions.wpApplyDeps?.fsWriteSyncLog ?? fsWriteSyncLog;
   const wpDecryptSecrets = appOptions.wpApplyDeps?.decryptSecrets ?? decryptSecrets;
+  const wpDecryptSecretsWithMeta =
+    appOptions.wpApplyDeps?.decryptSecretsWithMeta ??
+    (appOptions.wpApplyDeps?.decryptSecrets
+      ? <T>(payload: string, context?: VaultAadContext, opts?: VaultRuntimeOptions) => ({
+          secrets: appOptions.wpApplyDeps!.decryptSecrets!<T>(payload, context, opts),
+          version: (getCiphertextVersion(payload) === 'v2' ? 'v2' : 'v1') as 'v1' | 'v2',
+          matchedSource: 'gemini_v1' as const,
+        })
+      : decryptSecretsWithMeta);
+  const wpEncryptSecrets = appOptions.wpApplyDeps?.encryptSecrets ?? encryptSecrets;
+  const wpVerifyConnection =
+    appOptions.wpApplyDeps?.verifyWordPressConnection ?? verifyWordPressConnection;
+  const wpImportCatalog = appOptions.wpApplyDeps?.importWordPressCatalog ?? importWordPressCatalog;
+  const wpGetFirebaseConfig = appOptions.wpApplyDeps?.getFirebaseConfig ?? getFirebaseConfig;
   const wpFetchRemoteSnapshot =
     appOptions.wpApplyDeps?.fetchRemoteEntitySnapshot ?? fetchRemoteEntitySnapshot;
   const wpPushChange = appOptions.wpApplyDeps?.pushChangeToWordPress ?? pushChangeToWordPress;
   const wpInspectPageRaw = appOptions.wpApplyDeps?.inspectPageRaw ?? inspectPageRaw;
 
+  const isValidFirestoreDocId = (id: unknown): id is string =>
+    typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+
+  const getWpStorageOptions = (): WpCredentialStorageRuntimeOptions => ({
+    ...(appOptions.vaultRuntimeOptions
+      ? { vaultRuntimeOptions: appOptions.vaultRuntimeOptions }
+      : {}),
+    ...(appOptions.vaultV2WritesEnabled !== undefined
+      ? { vaultV2WritesEnabled: appOptions.vaultV2WritesEnabled }
+      : {}),
+    ...(appOptions.vaultServerAuthoritativeReady !== undefined
+      ? { vaultServerAuthoritativeReady: appOptions.vaultServerAuthoritativeReady }
+      : {}),
+    ...(appOptions.firebaseAdminRuntimeOptions
+      ? { adminRuntimeOptions: appOptions.firebaseAdminRuntimeOptions }
+      : {}),
+    ...(appOptions.wpApplyDeps?.getFirebaseConfig
+      ? { getFirebaseConfig: appOptions.wpApplyDeps.getFirebaseConfig }
+      : {}),
+    ...(appOptions.maintenanceOptions
+      ? { maintenanceOptions: appOptions.maintenanceOptions }
+      : {}),
+    ...(appOptions.wpCredentialStorageOptions || {}),
+  });
+
+  const getVaultState = () => {
+    const vaultOpts = appOptions.vaultRuntimeOptions;
+    const requested = appOptions.vaultV2WritesEnabled ?? isVaultV2WritesFlagEnabled();
+    const wpStorageOpts = getWpStorageOptions();
+    const isProdRuntime =
+      typeof wpStorageOpts.isProduction === 'boolean'
+        ? wpStorageOpts.isProduction
+        : process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
+    const wpStorageStatus = getWpCredentialStorageStatus(wpStorageOpts);
+    const serverReady =
+      !isProdRuntime && appOptions.vaultServerAuthoritativeReady !== undefined
+        ? appOptions.vaultServerAuthoritativeReady === true
+        : wpStorageStatus.authoritativeReady;
+    const dedicatedValid = hasDedicatedEncryptionKey(vaultOpts);
+    const configValid = isVaultConfigurationValid({
+      ...vaultOpts,
+      v2WritesEnabled: requested,
+      serverAuthoritativeReady: serverReady,
+    });
+    const effectiveV2WritesEnabled = Boolean(requested && serverReady && dedicatedValid);
+    return {
+      vaultOpts,
+      requested,
+      serverReady,
+      dedicatedValid,
+      configValid,
+      effectiveV2WritesEnabled,
+    };
+  };
+
+  const buildWpVaultContext = (websiteId: string, ownerId: string): VaultAadContext => {
+    const cfg = wpGetFirebaseConfig();
+    return {
+      projectId: cfg.projectId,
+      databaseId: cfg.firestoreDatabaseId,
+      collection: 'wpConnections',
+      documentId: websiteId,
+      ownerId,
+    };
+  };
+
   // ---------------------------------------------------------------------------
-  // 0. Health Endpoint (public, zero secrets)
+  // 0. Health Endpoint (public, read-only, zero secrets)
   // ---------------------------------------------------------------------------
   app.get('/api/health', (_req, res) => {
     let firebaseMeta: { projectId: string; firestoreDatabaseId: string } | null = null;
     try {
-      const cfg = getFirebaseConfig();
+      const cfg = wpGetFirebaseConfig();
       firebaseMeta = {
         projectId: cfg.projectId,
         firestoreDatabaseId: cfg.firestoreDatabaseId,
@@ -752,16 +1047,124 @@ export function createApp(appOptions: CreateAppOptions = {}) {
     const psiKeyCfg = getPageSpeedKeyConfig();
     const psiQuota = getPsiQuotaStatus();
     const geminiModels = getConfiguredGeminiModels();
+    const wpStorageOpts = getWpStorageOptions();
+    const wpStorageStatus = getWpCredentialStorageStatus(wpStorageOpts);
+    const vaultState = getVaultState();
+    const sharedReadinessEngine =
+      wpStorageOpts.readinessEngine ?? wpStorageOpts.adminRuntimeOptions?.readinessEngine;
+    const sharedReadinessConfig = wpStorageOpts.readinessOptions
+      ? {
+          ttlMs: wpStorageOpts.readinessOptions.ttlMs,
+          probeTimeoutMs: wpStorageOpts.readinessOptions.probeTimeoutMs,
+          backoffBaseMs: wpStorageOpts.readinessOptions.backoffBaseMs,
+          backoffMaxMs: wpStorageOpts.readinessOptions.backoffMaxMs,
+          now: wpStorageOpts.readinessOptions.now,
+          expectedProjectId: wpStorageOpts.readinessOptions.expectedProjectId,
+          expectedDatabaseId: wpStorageOpts.readinessOptions.expectedDatabaseId,
+        }
+      : wpStorageOpts.adminRuntimeOptions?.readinessConfig;
+    const adminOpts: FirebaseAdminRuntimeOptions | undefined =
+      appOptions.firebaseAdminRuntimeOptions
+        ? {
+            ...(firebaseMeta && !('projectId' in appOptions.firebaseAdminRuntimeOptions)
+              ? { projectId: firebaseMeta.projectId }
+              : {}),
+            ...(firebaseMeta && !('databaseId' in appOptions.firebaseAdminRuntimeOptions)
+              ? { databaseId: firebaseMeta.firestoreDatabaseId }
+              : {}),
+            ...appOptions.firebaseAdminRuntimeOptions,
+            ...(sharedReadinessEngine && !appOptions.firebaseAdminRuntimeOptions.readinessEngine
+              ? { readinessEngine: sharedReadinessEngine }
+              : {}),
+            ...(sharedReadinessConfig && !appOptions.firebaseAdminRuntimeOptions.readinessConfig
+              ? { readinessConfig: sharedReadinessConfig }
+              : {}),
+            ...(typeof wpStorageOpts.isProduction === 'boolean' &&
+            appOptions.firebaseAdminRuntimeOptions.isProduction === undefined
+              ? { isProduction: wpStorageOpts.isProduction }
+              : {}),
+          }
+        : firebaseMeta || sharedReadinessEngine || sharedReadinessConfig
+          ? {
+              ...(firebaseMeta
+                ? {
+                    projectId: firebaseMeta.projectId,
+                    databaseId: firebaseMeta.firestoreDatabaseId,
+                  }
+                : {}),
+              ...(sharedReadinessEngine ? { readinessEngine: sharedReadinessEngine } : {}),
+              ...(sharedReadinessConfig ? { readinessConfig: sharedReadinessConfig } : {}),
+              ...(typeof wpStorageOpts.isProduction === 'boolean'
+                ? { isProduction: wpStorageOpts.isProduction }
+                : {}),
+            }
+          : undefined;
+    const adminStatus = getFirebaseAdminStatus(adminOpts);
+    const maintenanceStatus = getCredentialMaintenanceStatus(
+      wpStorageOpts.maintenanceOptions
+    );
     res.json({
       ok: true,
       service: 'RankPilot AI',
       timestamp: new Date().toISOString(),
       firebase: firebaseMeta,
+      firebaseAdmin: {
+        configured: adminStatus.configured,
+        configValid: adminStatus.configValid,
+        connectivityVerified: adminStatus.connectivityVerified,
+        authMode: adminStatus.authMode,
+        namedDatabaseEnforced: adminStatus.namedDatabaseEnforced,
+        statusCode: adminStatus.statusCode,
+      },
+      maintenance: {
+        state: maintenanceStatus.state,
+        generation: maintenanceStatus.generation,
+        writeFrozen: maintenanceStatus.writeFrozen,
+        durableStateVerified: maintenanceStatus.durableStateVerified,
+        statusCode: maintenanceStatus.statusCode,
+      },
+      wpCredentialStorage: {
+        mode: wpStorageStatus.mode,
+        readinessState: wpStorageStatus.readinessState,
+        authoritativeModeRequested: wpStorageStatus.authoritativeModeRequested,
+        adminConfigured: wpStorageStatus.adminConfigured,
+        adminConfigValid: wpStorageStatus.adminConfigValid,
+        adminNamedDatabaseEnforced: wpStorageStatus.adminNamedDatabaseEnforced,
+        adminConnectivityVerified: wpStorageStatus.adminConnectivityVerified,
+        securityRulesCutoverVerified: wpStorageStatus.securityRulesCutoverVerified,
+        clientRuleVerifierConfigured: wpStorageStatus.clientRuleVerifierConfigured,
+        clientRuleVerifierId: wpStorageStatus.clientRuleVerifierId,
+        readinessFresh: wpStorageStatus.readinessFresh,
+        readinessTtlMs: wpStorageStatus.readinessTtlMs,
+        readinessExpiresAt: wpStorageStatus.readinessExpiresAt,
+        connectivityStatus: wpStorageStatus.connectivityStatus,
+        clientRulesStatus: wpStorageStatus.clientRulesStatus,
+        authoritativeReady: wpStorageStatus.authoritativeReady,
+        statusCode: wpStorageStatus.statusCode,
+      },
       capabilities: {
         geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
         geminiPrimaryModel: geminiModels.primaryModel,
         geminiFallbackModels: geminiModels.fallbackModels,
-        dedicatedVaultKey: hasDedicatedEncryptionKey(),
+        dedicatedVaultKey: vaultState.dedicatedValid,
+        vaultV2WritesEnabled: vaultState.effectiveV2WritesEnabled,
+        vaultServerAuthoritativeReady: vaultState.serverReady,
+        vaultConfigurationValid: vaultState.configValid,
+        firebaseAdminConfigured: adminStatus.configured,
+        firebaseAdminConfigValid: adminStatus.configValid,
+        firebaseAdminConnectivityVerified: adminStatus.connectivityVerified,
+        firebaseAdminAuthMode: adminStatus.authMode,
+        wpCredentialStorageMode: wpStorageStatus.mode,
+        wpCredentialStorageReadinessState: wpStorageStatus.readinessState,
+        wpCredentialStorageAuthoritativeModeRequested:
+          wpStorageStatus.authoritativeModeRequested,
+        wpCredentialStorageRulesCutoverVerified:
+          wpStorageStatus.securityRulesCutoverVerified,
+        wpCredentialStorageFresh: wpStorageStatus.readinessFresh,
+        wpClientRuleVerifierConfigured: wpStorageStatus.clientRuleVerifierConfigured,
+        wpCredentialStorageReady: wpStorageStatus.authoritativeReady,
+        wpCredentialMaintenanceState: maintenanceStatus.state,
+        wpCredentialWriteFrozen: maintenanceStatus.writeFrozen,
         wpLivePublishingEnabled,
         pageSpeedKeyConfigured: Boolean(psiKeyCfg.apiKey),
         pageSpeedKeySource: psiKeyCfg.source,
@@ -2024,16 +2427,104 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         wcConsumerSecret?: string;
       };
 
-      if (!websiteId || !siteUrl) {
-        res.status(400).json({ error: 'websiteId and siteUrl are required.' });
+      if (!isValidFirestoreDocId(websiteId) || !siteUrl || typeof siteUrl !== 'string') {
+        res.status(400).json({ error: 'Valid websiteId and siteUrl are required.' });
         return;
       }
 
-      const auth = req.firebaseAuth!;
-      const existingConn = await fsGetDoc<{
-        encryptedSecrets?: string;
+      const auth = req.firebaseAuth;
+      if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim() || auth.uid.trim() !== auth.uid) {
+        res.status(401).json({ error: 'Authenticated Firebase user ID is required.' });
+        return;
+      }
+
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
+
+      if (storageMode === 'authoritative') {
+        const result = await saveAuthorizedConnection({
+          uid: auth.uid,
+          websiteId,
+          siteUrl,
+          wpUsername,
+          wpAppPassword,
+          wcConsumerKey,
+          wcConsumerSecret,
+          verifyWordPressConnection: wpVerifyConnection,
+          options: storageOpts,
+        });
+
+        await wpFsWriteSyncLog(auth, {
+          websiteId,
+          channel: result.wcVerified ? 'woocommerce' : 'wordpress',
+          action: 'Verify & save connection',
+          status: 'success',
+          detail: result.message,
+        });
+
+        res.json({
+          connected: true,
+          siteUrl: result.siteUrl,
+          seoPlugin: result.seoPlugin,
+          wpVerified: result.wpVerified,
+          wcVerified: result.wcVerified,
+          message: result.message,
+        });
+        return;
+      }
+
+      assertConfiguredMaintenanceAllowsWrites(storageOpts.maintenanceOptions);
+
+      const website = await wpFsGetDoc<{ ownerId?: string }>(
+        auth.idToken,
+        'websites',
+        websiteId
+      );
+      if (
+        !website ||
+        typeof website.ownerId !== 'string' ||
+        !website.ownerId.trim() ||
+        website.ownerId !== auth.uid
+      ) {
+        res.status(403).json({
+          error: 'You do not have permission to manage WordPress credentials for this website.',
+        });
+        return;
+      }
+
+      const existingMeta = await wpFsGetDocWithMeta<{
+        ownerId?: string;
+        websiteId?: string;
+        encryptedSecrets?: unknown;
         wpUsername?: string;
       }>(auth.idToken, 'wpConnections', websiteId);
+
+      if (existingMeta) {
+        if (
+          typeof existingMeta.data.ownerId !== 'string' ||
+          !existingMeta.data.ownerId.trim() ||
+          existingMeta.data.ownerId !== auth.uid ||
+          typeof existingMeta.data.websiteId !== 'string' ||
+          !existingMeta.data.websiteId.trim() ||
+          existingMeta.data.websiteId !== websiteId
+        ) {
+          res.status(403).json({
+            error: 'Connection ownership verification failed for this website.',
+          });
+          return;
+        }
+        if (!isValidFirestoreTimestamp(existingMeta.updateTime)) {
+          res.status(409).json({
+            error:
+              'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+            code: 'CONCURRENCY_METADATA_REQUIRED',
+          });
+          return;
+        }
+      }
+
+      const vaultState = getVaultState();
+      const vaultContext = buildWpVaultContext(websiteId, auth.uid);
 
       let prevSecrets: WpSecrets = {
         wpUsername: '',
@@ -2041,12 +2532,61 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         wcConsumerKey: '',
         wcConsumerSecret: '',
       };
-      if (existingConn?.encryptedSecrets) {
-        try {
-          prevSecrets = decryptSecrets<WpSecrets>(existingConn.encryptedSecrets);
-        } catch {
-          // ignore corrupted previous cipher
+      let existingVersion: 'v1' | 'v2' | 'unknown' | null = null;
+      let preferredV1KeySource: 'gemini' | 'dedicated' = 'gemini';
+
+      if (existingMeta) {
+        const rawEncrypted = existingMeta.data.encryptedSecrets;
+        if (typeof rawEncrypted !== 'string' || !rawEncrypted.trim()) {
+          throw new VaultError(
+            'VAULT_MALFORMED_CIPHERTEXT',
+            'Existing WordPress connection has missing or invalid encrypted credentials and cannot be overwritten.',
+            409
+          );
         }
+        existingVersion = getCiphertextVersion(rawEncrypted);
+        // Fail closed if existing credentials cannot be decrypted — never overwrite or clear stored secrets
+        const decryptedMeta = wpDecryptSecretsWithMeta<WpSecrets>(
+          rawEncrypted,
+          vaultContext,
+          vaultState.vaultOpts
+        );
+        prevSecrets = decryptedMeta.secrets;
+        if (
+          decryptedMeta.matchedSource === 'dedicated_v1' ||
+          decryptedMeta.matchedSource === 'legacy_dedicated_v1'
+        ) {
+          preferredV1KeySource = 'dedicated';
+        }
+      }
+
+      if (vaultState.requested && !vaultState.effectiveV2WritesEnabled) {
+        const code = !vaultState.dedicatedValid
+          ? 'VAULT_INVALID_CONFIG'
+          : 'VAULT_V2_PREREQUISITES_UNAVAILABLE';
+        res.status(503).json({
+          error:
+            'v2 credential encryption cannot be activated until a valid canonical 256-bit CREDENTIALS_ENCRYPTION_KEY and server-authoritative storage prerequisites are ready.',
+          code,
+        });
+        return;
+      }
+
+      if (existingVersion === 'v2' && !vaultState.effectiveV2WritesEnabled) {
+        res.status(503).json({
+          error:
+            'Existing v2 encrypted credentials cannot be downgraded to v1 while v2 vault writes are disabled.',
+          code: 'VAULT_V2_DOWNGRADE_BLOCKED',
+        });
+        return;
+      }
+
+      if (!vaultState.configValid) {
+        throw new VaultError(
+          'VAULT_INVALID_CONFIG',
+          'Vault encryption key configuration is invalid or unavailable for credential storage.',
+          500
+        );
       }
 
       const mergedSecrets: WpSecrets = {
@@ -2056,12 +2596,22 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         wcConsumerSecret: (wcConsumerSecret || prevSecrets.wcConsumerSecret || '').trim(),
       };
 
-      const check = await verifyWordPressConnection({
+      const check = await wpVerifyConnection({
         siteUrl,
         secrets: mergedSecrets,
       });
 
-      const encrypted = encryptSecrets(mergedSecrets as unknown as Record<string, string>);
+      const encrypted = vaultState.effectiveV2WritesEnabled
+        ? wpEncryptSecrets(mergedSecrets as unknown as Record<string, string>, {
+            ...vaultState.vaultOpts,
+            mode: 'v2',
+            context: vaultContext,
+          })
+        : wpEncryptSecrets(mergedSecrets as unknown as Record<string, string>, {
+            ...vaultState.vaultOpts,
+            mode: 'v1',
+            preferredKeySource: preferredV1KeySource,
+          });
       const nowIso = new Date().toISOString().slice(0, 64);
 
       const connPayload = {
@@ -2078,26 +2628,36 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         syncMessage: check.message.slice(0, 500),
       };
 
-      if (existingConn) {
-        await fsUpdateDoc(auth.idToken, 'wpConnections', websiteId, {
-          siteUrl: connPayload.siteUrl,
-          wpUsername: connPayload.wpUsername,
-          seoPlugin: connPayload.seoPlugin,
-          hasWpAppPassword: connPayload.hasWpAppPassword,
-          hasWcKeys: connPayload.hasWcKeys,
-          encryptedSecrets: connPayload.encryptedSecrets,
-          status: connPayload.status,
-          lastSyncAt: connPayload.lastSyncAt,
-          syncMessage: connPayload.syncMessage,
-        });
+      if (existingMeta) {
+        await wpFsUpdateDoc(
+          auth.idToken,
+          'wpConnections',
+          websiteId,
+          {
+            siteUrl: connPayload.siteUrl,
+            wpUsername: connPayload.wpUsername,
+            seoPlugin: connPayload.seoPlugin,
+            hasWpAppPassword: connPayload.hasWpAppPassword,
+            hasWcKeys: connPayload.hasWcKeys,
+            encryptedSecrets: connPayload.encryptedSecrets,
+            status: connPayload.status,
+            lastSyncAt: connPayload.lastSyncAt,
+            syncMessage: connPayload.syncMessage,
+          },
+          {
+            setUpdatedAt: true,
+            expectedUpdateTime: existingMeta.updateTime,
+            requireUpdateTime: true,
+          }
+        );
       } else {
-        await fsCreateDoc(auth.idToken, 'wpConnections', websiteId, connPayload, [
+        await wpFsCreateDoc(auth.idToken, 'wpConnections', websiteId, connPayload, [
           'createdAt',
           'updatedAt',
         ]);
       }
 
-      await fsWriteSyncLog(auth, {
+      await wpFsWriteSyncLog(auth, {
         websiteId,
         channel: check.wcVerified ? 'woocommerce' : 'wordpress',
         action: 'Verify & save connection',
@@ -2114,6 +2674,34 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         message: check.message,
       });
     } catch (err) {
+      if (
+        err instanceof CredentialMaintenanceError ||
+        err instanceof WpCredentialStoreError ||
+        err instanceof FirebaseAdminError
+      ) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof VaultError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (isFirestoreConcurrencyMetadataError(err)) {
+        res.status(409).json({
+          error:
+            'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+          code: 'CONCURRENCY_METADATA_REQUIRED',
+        });
+        return;
+      }
+      if (isFirestoreConflictError(err)) {
+        res.status(409).json({
+          error:
+            'WordPress connection credentials were modified concurrently. Reload the connection and try again.',
+          code: 'CONCURRENT_MODIFICATION',
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'WordPress connection failed.';
       res.status(400).json({ error: msg });
     }
@@ -2122,28 +2710,178 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
   app.post('/api/wordpress/import', requireFirebaseAuth, aiLimiter, async (req, res) => {
     try {
       const { websiteId } = req.body as { websiteId?: string };
-      if (!websiteId) {
-        res.status(400).json({ error: 'websiteId is required.' });
+      if (!isValidFirestoreDocId(websiteId)) {
+        res.status(400).json({ error: 'Valid websiteId is required.' });
         return;
       }
 
-      const auth = req.firebaseAuth!;
-      const conn = await fsGetDoc<{
+      const auth = req.firebaseAuth;
+      if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim() || auth.uid.trim() !== auth.uid) {
+        res.status(401).json({ error: 'Authenticated Firebase user ID is required.' });
+        return;
+      }
+
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
+
+      if (storageMode === 'authoritative') {
+        await preflightAuthoritativeMaintenanceForWrite(storageOpts);
+        const connRead = await readAuthorizedConnection({
+          uid: auth.uid,
+          websiteId,
+          options: storageOpts,
+        });
+
+        const { entities, warnings } = await wpImportCatalog({
+          siteUrl: connRead.connection.siteUrl,
+          secrets: connRead.secrets,
+          preferredPlugin: connRead.connection.seoPlugin || 'none',
+        });
+
+        const nowIso = new Date().toISOString().slice(0, 64);
+        let importedCount = 0;
+
+        for (const entity of entities.slice(0, 60)) {
+          const docId = `wpe_${websiteId}_${entity.entityType}_${entity.remoteId}`.slice(0, 128);
+          const existing = await wpFsGetDoc(auth.idToken, 'wpEntities', docId);
+          const mutableFields = {
+            title: entity.title,
+            slug: entity.slug,
+            url: entity.url,
+            status: entity.status,
+            description: entity.description,
+            shortDescription: entity.shortDescription,
+            seoTitle: entity.seoTitle,
+            seoDescription: entity.seoDescription,
+            focusKeyword: entity.focusKeyword,
+            seoPlugin: entity.seoPlugin,
+            imagesCount: Math.trunc(entity.imagesCount),
+            missingAltCount: Math.trunc(entity.missingAltCount),
+            lastImportedAt: nowIso,
+          };
+
+          if (existing) {
+            await wpFsUpdateDoc(auth.idToken, 'wpEntities', docId, mutableFields, true);
+          } else {
+            await wpFsCreateDoc(
+              auth.idToken,
+              'wpEntities',
+              docId,
+              {
+                ownerId: auth.uid,
+                websiteId,
+                remoteId: Math.trunc(entity.remoteId),
+                entityType: entity.entityType,
+                ...mutableFields,
+              },
+              ['createdAt', 'updatedAt']
+            );
+          }
+          importedCount++;
+        }
+
+        const detectedPlugin =
+          entities.find((e) => e.seoPlugin !== 'none')?.seoPlugin ||
+          connRead.connection.seoPlugin ||
+          'none';
+
+        await updateConnectionStatusAfterImport({
+          uid: auth.uid,
+          websiteId,
+          expectedWebsiteUpdateTime: connRead.websiteUpdateTime,
+          expectedConnUpdateTime: connRead.connUpdateTime,
+          lastSyncAt: nowIso,
+          seoPlugin: detectedPlugin,
+          syncMessage: `Imported ${importedCount} catalog item(s)${warnings.length ? ` (${warnings.length} warnings)` : ''}.`.slice(
+            0,
+            500
+          ),
+          options: storageOpts,
+        });
+
+        await wpFsWriteSyncLog(auth, {
+          websiteId,
+          channel: 'wordpress',
+          action: `Import catalog (${importedCount} items)`,
+          status: warnings.length ? 'warning' : 'success',
+          detail: warnings.length
+            ? `Imported ${importedCount} items. Warnings: ${warnings.join('; ')}`
+            : `Successfully imported ${importedCount} products, categories, posts, and pages.`,
+        });
+
+        res.json({ importedCount, warnings, seoPlugin: detectedPlugin });
+        return;
+      }
+
+      assertConfiguredMaintenanceAllowsWrites(storageOpts.maintenanceOptions);
+
+      const website = await wpFsGetDoc<{ ownerId?: string }>(
+        auth.idToken,
+        'websites',
+        websiteId
+      );
+      if (
+        !website ||
+        typeof website.ownerId !== 'string' ||
+        !website.ownerId.trim() ||
+        website.ownerId !== auth.uid
+      ) {
+        res.status(403).json({
+          error: 'You do not have permission to import WordPress catalog data for this website.',
+        });
+        return;
+      }
+
+      const connMeta = await wpFsGetDocWithMeta<{
+        ownerId?: string;
+        websiteId?: string;
         siteUrl: string;
-        encryptedSecrets: string;
+        encryptedSecrets?: unknown;
         seoPlugin: DetectedSeoPlugin;
       }>(auth.idToken, 'wpConnections', websiteId);
 
-      if (!conn || !conn.encryptedSecrets) {
+      if (!connMeta) {
         res.status(404).json({ error: 'WordPress/WooCommerce connection not configured for this website.' });
         return;
       }
+      if (
+        typeof connMeta.data.ownerId !== 'string' ||
+        !connMeta.data.ownerId.trim() ||
+        connMeta.data.ownerId !== auth.uid ||
+        typeof connMeta.data.websiteId !== 'string' ||
+        !connMeta.data.websiteId.trim() ||
+        connMeta.data.websiteId !== websiteId
+      ) {
+        res.status(403).json({ error: 'Connection ownership verification failed for this website.' });
+        return;
+      }
+      if (!isValidFirestoreTimestamp(connMeta.updateTime)) {
+        res.status(409).json({
+          error:
+            'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+          code: 'CONCURRENCY_METADATA_REQUIRED',
+        });
+        return;
+      }
+      if (typeof connMeta.data.encryptedSecrets !== 'string' || !connMeta.data.encryptedSecrets.trim()) {
+        throw new VaultError(
+          'VAULT_MALFORMED_CIPHERTEXT',
+          'Stored WordPress connection credentials are missing or invalid.',
+          409
+        );
+      }
 
-      const secrets = decryptSecrets<WpSecrets>(conn.encryptedSecrets);
-      const { entities, warnings } = await importWordPressCatalog({
-        siteUrl: conn.siteUrl,
+      const vaultState = getVaultState();
+      const vaultContext = buildWpVaultContext(websiteId, auth.uid);
+      const secrets = wpDecryptSecrets<WpSecrets>(
+        connMeta.data.encryptedSecrets,
+        vaultContext,
+        vaultState.vaultOpts
+      );
+      const { entities, warnings } = await wpImportCatalog({
+        siteUrl: connMeta.data.siteUrl,
         secrets,
-        preferredPlugin: conn.seoPlugin || 'none',
+        preferredPlugin: connMeta.data.seoPlugin || 'none',
       });
 
       const nowIso = new Date().toISOString().slice(0, 64);
@@ -2151,7 +2889,7 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
 
       for (const entity of entities.slice(0, 60)) {
         const docId = `wpe_${websiteId}_${entity.entityType}_${entity.remoteId}`.slice(0, 128);
-        const existing = await fsGetDoc(auth.idToken, 'wpEntities', docId);
+        const existing = await wpFsGetDoc(auth.idToken, 'wpEntities', docId);
         const mutableFields = {
           title: entity.title,
           slug: entity.slug,
@@ -2169,9 +2907,9 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         };
 
         if (existing) {
-          await fsUpdateDoc(auth.idToken, 'wpEntities', docId, mutableFields, true);
+          await wpFsUpdateDoc(auth.idToken, 'wpEntities', docId, mutableFields, true);
         } else {
-          await fsCreateDoc(
+          await wpFsCreateDoc(
             auth.idToken,
             'wpEntities',
             docId,
@@ -2189,16 +2927,27 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       }
 
       const detectedPlugin =
-        entities.find((e) => e.seoPlugin !== 'none')?.seoPlugin || conn.seoPlugin || 'none';
+        entities.find((e) => e.seoPlugin !== 'none')?.seoPlugin || connMeta.data.seoPlugin || 'none';
 
-      await fsUpdateDoc(auth.idToken, 'wpConnections', websiteId, {
-        status: 'connected',
-        lastSyncAt: nowIso,
-        seoPlugin: detectedPlugin,
-        syncMessage: `Imported ${importedCount} catalog item(s)${warnings.length ? ` (${warnings.length} warnings)` : ''}.`.slice(0, 500),
-      });
+      // Status-only metadata update — never triggers lazy v1 -> v2 migration or overwrites encryptedSecrets
+      await wpFsUpdateDoc(
+        auth.idToken,
+        'wpConnections',
+        websiteId,
+        {
+          status: 'connected',
+          lastSyncAt: nowIso,
+          seoPlugin: detectedPlugin,
+          syncMessage: `Imported ${importedCount} catalog item(s)${warnings.length ? ` (${warnings.length} warnings)` : ''}.`.slice(0, 500),
+        },
+        {
+          setUpdatedAt: true,
+          expectedUpdateTime: connMeta.updateTime,
+          requireUpdateTime: true,
+        }
+      );
 
-      await fsWriteSyncLog(auth, {
+      await wpFsWriteSyncLog(auth, {
         websiteId,
         channel: 'wordpress',
         action: `Import catalog (${importedCount} items)`,
@@ -2210,8 +2959,35 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
 
       res.json({ importedCount, warnings, seoPlugin: detectedPlugin });
     } catch (err) {
+      if (
+        err instanceof CredentialMaintenanceError ||
+        err instanceof WpCredentialStoreError ||
+        err instanceof FirebaseAdminError
+      ) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof VaultError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (isFirestoreConcurrencyMetadataError(err)) {
+        res.status(409).json({
+          error:
+            'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+          code: 'CONCURRENCY_METADATA_REQUIRED',
+        });
+        return;
+      }
+      if (isFirestoreConflictError(err)) {
+        res.status(409).json({
+          error: 'Connection state changed concurrently during catalog sync. Please retry.',
+          code: 'CONCURRENT_MODIFICATION',
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'WordPress catalog import failed.';
-      res.status(500).json({ error: msg });
+      res.status(400).json({ error: msg });
     }
   });
 
@@ -2226,7 +3002,11 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
     }
 
     let appliedOptForLog: { websiteId: string; remoteId: number; entityType: string } | null = null;
-    const auth = req.firebaseAuth!;
+    const auth = req.firebaseAuth;
+    if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim()) {
+      res.status(401).json({ error: 'Authenticated user verification failed.' });
+      return;
+    }
     const { optimizationId, expectedApprovalRevision, expectedApprovedValues, recheckLive = true } =
       (req.body || {}) as {
         optimizationId?: string;
@@ -2234,8 +3014,8 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         expectedApprovedValues?: Partial<Record<WritableOptimizationFieldKey, string>>;
         recheckLive?: boolean;
       };
-    if (!optimizationId || typeof optimizationId !== 'string') {
-      res.status(400).json({ error: 'optimizationId is required.' });
+    if (!optimizationId || typeof optimizationId !== 'string' || !isValidFirestoreDocId(optimizationId)) {
+      res.status(400).json({ error: 'Valid optimizationId is required.' });
       return;
     }
 
@@ -2281,8 +3061,17 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         res.status(404).json({ error: 'Optimization record not found.' });
         return;
       }
-      if (opt.ownerId !== auth.uid) {
+      if (typeof opt.ownerId !== 'string' || !opt.ownerId.trim() || opt.ownerId !== auth.uid) {
         res.status(403).json({ error: 'You do not have permission to publish this optimization.' });
+        return;
+      }
+      if (
+        typeof opt.websiteId !== 'string' ||
+        !opt.websiteId.trim() ||
+        opt.websiteId !== opt.websiteId.trim() ||
+        !isValidFirestoreDocId(opt.websiteId)
+      ) {
+        res.status(403).json({ error: 'Optimization website association is missing or invalid.' });
         return;
       }
       appliedOptForLog = {
@@ -2296,12 +3085,28 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         'websites',
         opt.websiteId
       );
-      if (!website || website.ownerId !== auth.uid) {
+      if (
+        !website ||
+        typeof website.ownerId !== 'string' ||
+        !website.ownerId.trim() ||
+        website.ownerId !== auth.uid
+      ) {
         res.status(403).json({ error: 'Website ownership verification failed for this optimization.' });
         return;
       }
 
-      if (opt.entityId) {
+      if (opt.entityId !== undefined) {
+        if (
+          typeof opt.entityId !== 'string' ||
+          !opt.entityId.trim() ||
+          opt.entityId !== opt.entityId.trim() ||
+          !isValidFirestoreDocId(opt.entityId)
+        ) {
+          res.status(409).json({
+            error: 'Linked WordPress entity identifier is malformed.',
+          });
+          return;
+        }
         const linkedEntity = await wpFsGetDoc<{
           ownerId: string;
           websiteId: string;
@@ -2310,7 +3115,11 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         }>(auth.idToken, 'wpEntities', opt.entityId);
         if (
           !linkedEntity ||
+          typeof linkedEntity.ownerId !== 'string' ||
+          !linkedEntity.ownerId.trim() ||
           linkedEntity.ownerId !== auth.uid ||
+          typeof linkedEntity.websiteId !== 'string' ||
+          !linkedEntity.websiteId.trim() ||
           linkedEntity.websiteId !== opt.websiteId ||
           Number(linkedEntity.remoteId) !== Number(opt.remoteId) ||
           linkedEntity.entityType !== opt.entityType
@@ -2387,19 +3196,62 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         return;
       }
 
-      const conn = await wpFsGetDoc<{
-        ownerId?: string;
-        siteUrl: string;
-        encryptedSecrets: string;
-        seoPlugin: DetectedSeoPlugin;
-      }>(auth.idToken, 'wpConnections', opt.websiteId);
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
 
-      if (!conn || !conn.encryptedSecrets || (conn.ownerId && conn.ownerId !== auth.uid)) {
-        res.status(404).json({ error: 'No active WordPress/WooCommerce connection found for this website.' });
-        return;
+      let connSiteUrl = '';
+      let seoPlugin: DetectedSeoPlugin = 'none';
+      let legacyEncryptedSecrets = '';
+
+      if (storageMode === 'authoritative') {
+        const authRead = await readAuthorizedConnection({
+          uid: auth.uid,
+          websiteId: opt.websiteId,
+          options: storageOpts,
+        });
+        connSiteUrl = authRead.connection.siteUrl;
+        seoPlugin = authRead.connection.seoPlugin || 'none';
+        // Resolved secrets passed later without re-decrypting legacy fields
+        var authoritativeApplySecrets: WpSecrets | null = authRead.secrets;
+      } else {
+        var authoritativeApplySecrets: WpSecrets | null = null;
+        const conn = await wpFsGetDoc<{
+          ownerId?: string;
+          websiteId?: string;
+          siteUrl: string;
+          encryptedSecrets?: unknown;
+          seoPlugin: DetectedSeoPlugin;
+        }>(auth.idToken, 'wpConnections', opt.websiteId);
+
+        if (!conn) {
+          res.status(404).json({ error: 'No active WordPress/WooCommerce connection found for this website.' });
+          return;
+        }
+        if (
+          typeof conn.ownerId !== 'string' ||
+          !conn.ownerId.trim() ||
+          conn.ownerId !== auth.uid ||
+          typeof conn.websiteId !== 'string' ||
+          !conn.websiteId.trim() ||
+          conn.websiteId !== conn.websiteId.trim() ||
+          !isValidFirestoreDocId(conn.websiteId) ||
+          conn.websiteId !== opt.websiteId
+        ) {
+          res.status(403).json({ error: 'Connection ownership verification failed for this website.' });
+          return;
+        }
+        if (typeof conn.encryptedSecrets !== 'string' || !conn.encryptedSecrets.trim()) {
+          throw new VaultError(
+            'VAULT_MALFORMED_CIPHERTEXT',
+            'Stored WordPress connection credentials are missing or invalid.',
+            409
+          );
+        }
+        connSiteUrl = conn.siteUrl;
+        seoPlugin = conn.seoPlugin || 'none';
+        legacyEncryptedSecrets = conn.encryptedSecrets;
       }
 
-      const seoPlugin: DetectedSeoPlugin = conn.seoPlugin || 'none';
       const supportedWritable = getWritableFieldsForTarget(opt.entityType, seoPlugin, opt.remoteId);
 
       // Fail closed if any approved writable field is empty (never clear live WP content silently)
@@ -2464,11 +3316,18 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         }
       }
 
-      const secrets = wpDecryptSecrets<WpSecrets>(conn.encryptedSecrets);
+      const vaultState = getVaultState();
+      const secrets =
+        authoritativeApplySecrets ??
+        wpDecryptSecrets<WpSecrets>(
+          legacyEncryptedSecrets,
+          buildWpVaultContext(opt.websiteId, auth.uid),
+          vaultState.vaultOpts
+        );
 
       // Verify current live entity on WordPress/WooCommerce before mutating anything
       const remoteSnap: RemoteEntitySnapshot = await wpFetchRemoteSnapshot({
-        siteUrl: conn.siteUrl,
+        siteUrl: connSiteUrl,
         secrets,
         seoPlugin,
         entityType: opt.entityType,
@@ -2545,7 +3404,7 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       }
 
       const pushRes = await wpPushChange({
-        siteUrl: conn.siteUrl,
+        siteUrl: connSiteUrl,
         secrets,
         seoPlugin,
         entityType: opt.entityType,
@@ -2634,6 +3493,14 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         verifiedScore,
       });
     } catch (err) {
+      if (err instanceof WpCredentialStoreError || err instanceof FirebaseAdminError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof VaultError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Failed applying optimization to WordPress.';
       if (appliedOptForLog) {
         await wpFsWriteSyncLog(auth, {
@@ -2664,10 +3531,14 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       return;
     }
 
-    const auth = req.firebaseAuth!;
+    const auth = req.firebaseAuth;
+    if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim()) {
+      res.status(401).json({ error: 'Authenticated user verification failed.' });
+      return;
+    }
     const { optimizationId } = (req.body || {}) as { optimizationId?: string };
-    if (!optimizationId || typeof optimizationId !== 'string') {
-      res.status(400).json({ error: 'optimizationId is required.' });
+    if (!optimizationId || typeof optimizationId !== 'string' || !isValidFirestoreDocId(optimizationId)) {
+      res.status(400).json({ error: 'Valid optimizationId is required.' });
       return;
     }
 
@@ -2696,6 +3567,7 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       const opt = await wpFsGetDoc<{
         ownerId: string;
         websiteId: string;
+        entityId?: string;
         remoteId: number;
         entityType: WpEntityType | 'url';
         targetUrl?: string;
@@ -2718,8 +3590,17 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         res.status(404).json({ error: 'Optimization record not found.' });
         return;
       }
-      if (opt.ownerId !== auth.uid) {
+      if (typeof opt.ownerId !== 'string' || !opt.ownerId.trim() || opt.ownerId !== auth.uid) {
         res.status(403).json({ error: 'You do not have permission to roll back this optimization.' });
+        return;
+      }
+      if (
+        typeof opt.websiteId !== 'string' ||
+        !opt.websiteId.trim() ||
+        opt.websiteId !== opt.websiteId.trim() ||
+        !isValidFirestoreDocId(opt.websiteId)
+      ) {
+        res.status(403).json({ error: 'Optimization website association is missing or invalid.' });
         return;
       }
       if (opt.status !== 'applied') {
@@ -2765,24 +3646,122 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         }
       }
 
-      const conn = await wpFsGetDoc<{
-        ownerId?: string;
-        siteUrl: string;
-        encryptedSecrets: string;
-        seoPlugin: DetectedSeoPlugin;
-      }>(auth.idToken, 'wpConnections', opt.websiteId);
-
-      if (!conn || !conn.encryptedSecrets || (conn.ownerId && conn.ownerId !== auth.uid)) {
-        res.status(404).json({ error: 'WordPress connection not found.' });
+      const website = await wpFsGetDoc<{ ownerId?: string }>(
+        auth.idToken,
+        'websites',
+        opt.websiteId
+      );
+      if (
+        !website ||
+        typeof website.ownerId !== 'string' ||
+        !website.ownerId.trim() ||
+        website.ownerId !== auth.uid
+      ) {
+        res.status(403).json({
+          error: 'Website ownership verification failed for this optimization.',
+        });
         return;
       }
 
-      const seoPlugin: DetectedSeoPlugin = conn.seoPlugin || 'none';
-      const secrets = wpDecryptSecrets<WpSecrets>(conn.encryptedSecrets);
+      if (opt.entityId !== undefined) {
+        if (
+          typeof opt.entityId !== 'string' ||
+          !opt.entityId.trim() ||
+          opt.entityId !== opt.entityId.trim() ||
+          !isValidFirestoreDocId(opt.entityId)
+        ) {
+          res.status(409).json({
+            error: 'Linked WordPress entity identifier is malformed.',
+          });
+          return;
+        }
+        const linkedEntity = await wpFsGetDoc<{
+          ownerId: string;
+          websiteId: string;
+          remoteId: number;
+          entityType: string;
+        }>(auth.idToken, 'wpEntities', opt.entityId);
+        if (
+          !linkedEntity ||
+          typeof linkedEntity.ownerId !== 'string' ||
+          !linkedEntity.ownerId.trim() ||
+          linkedEntity.ownerId !== auth.uid ||
+          typeof linkedEntity.websiteId !== 'string' ||
+          !linkedEntity.websiteId.trim() ||
+          linkedEntity.websiteId !== opt.websiteId ||
+          Number(linkedEntity.remoteId) !== Number(opt.remoteId) ||
+          linkedEntity.entityType !== opt.entityType
+        ) {
+          res.status(409).json({
+            error: 'Linked WordPress entity verification failed or no longer matches this website/entity.',
+          });
+          return;
+        }
+      }
+
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
+
+      let connSiteUrl = '';
+      let seoPlugin: DetectedSeoPlugin = 'none';
+      let secrets: WpSecrets;
+
+      if (storageMode === 'authoritative') {
+        const authRead = await readAuthorizedConnection({
+          uid: auth.uid,
+          websiteId: opt.websiteId,
+          options: storageOpts,
+        });
+        connSiteUrl = authRead.connection.siteUrl;
+        seoPlugin = authRead.connection.seoPlugin || 'none';
+        secrets = authRead.secrets;
+      } else {
+        const conn = await wpFsGetDoc<{
+          ownerId?: string;
+          websiteId?: string;
+          siteUrl: string;
+          encryptedSecrets?: unknown;
+          seoPlugin: DetectedSeoPlugin;
+        }>(auth.idToken, 'wpConnections', opt.websiteId);
+
+        if (!conn) {
+          res.status(404).json({ error: 'WordPress connection not found.' });
+          return;
+        }
+        if (
+          typeof conn.ownerId !== 'string' ||
+          !conn.ownerId.trim() ||
+          conn.ownerId !== auth.uid ||
+          typeof conn.websiteId !== 'string' ||
+          !conn.websiteId.trim() ||
+          conn.websiteId !== conn.websiteId.trim() ||
+          !isValidFirestoreDocId(conn.websiteId) ||
+          conn.websiteId !== opt.websiteId
+        ) {
+          res.status(403).json({ error: 'Connection ownership verification failed for this website.' });
+          return;
+        }
+        if (typeof conn.encryptedSecrets !== 'string' || !conn.encryptedSecrets.trim()) {
+          throw new VaultError(
+            'VAULT_MALFORMED_CIPHERTEXT',
+            'Stored WordPress connection credentials are missing or invalid.',
+            409
+          );
+        }
+
+        connSiteUrl = conn.siteUrl;
+        seoPlugin = conn.seoPlugin || 'none';
+        const vaultState = getVaultState();
+        secrets = wpDecryptSecrets<WpSecrets>(
+          conn.encryptedSecrets,
+          buildWpVaultContext(opt.websiteId, auth.uid),
+          vaultState.vaultOpts
+        );
+      }
 
       // Verify current live WordPress values still match the applied draft values (never overwrite newer edits)
       const remoteSnap = await wpFetchRemoteSnapshot({
-        siteUrl: conn.siteUrl,
+        siteUrl: connSiteUrl,
         secrets,
         seoPlugin,
         entityType: opt.entityType,
@@ -2818,7 +3797,7 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       }
 
       const rollbackRes = await wpPushChange({
-        siteUrl: conn.siteUrl,
+        siteUrl: connSiteUrl,
         secrets,
         seoPlugin,
         entityType: opt.entityType,
@@ -2890,6 +3869,14 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         restoredFields: opt.appliedFields,
       });
     } catch (err) {
+      if (err instanceof WpCredentialStoreError || err instanceof FirebaseAdminError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (err instanceof VaultError) {
+        res.status(err.httpStatus).json({ error: err.message, code: err.code });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Rollback failed.';
       res.status(500).json({ error: msg });
     } finally {
@@ -2900,13 +3887,93 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
   app.delete('/api/wordpress/disconnect', requireFirebaseAuth, async (req, res) => {
     try {
       const websiteId = String(req.query.websiteId || req.body?.websiteId || '').trim();
-      if (!websiteId) {
-        res.status(400).json({ error: 'websiteId is required.' });
+      if (!isValidFirestoreDocId(websiteId)) {
+        res.status(400).json({ error: 'Valid websiteId is required.' });
         return;
       }
-      const auth = req.firebaseAuth!;
-      await fsDeleteDoc(auth.idToken, 'wpConnections', websiteId);
-      await fsWriteSyncLog(auth, {
+      const auth = req.firebaseAuth;
+      if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim() || auth.uid.trim() !== auth.uid) {
+        res.status(401).json({ error: 'Authenticated Firebase user ID is required.' });
+        return;
+      }
+
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
+
+      if (storageMode === 'authoritative') {
+        const result = await disconnectAuthorizedConnection({
+          uid: auth.uid,
+          websiteId,
+          options: storageOpts,
+        });
+        if (result.deleted) {
+          await wpFsWriteSyncLog(auth, {
+            websiteId,
+            channel: 'wordpress',
+            action: 'Disconnect store credentials',
+            status: 'warning',
+            detail: 'Removed encrypted WordPress/WooCommerce credentials from server vault.',
+          });
+        }
+        res.json({ ok: true });
+        return;
+      }
+
+      assertConfiguredMaintenanceAllowsWrites(storageOpts.maintenanceOptions);
+
+      const website = await wpFsGetDoc<{ ownerId?: string }>(
+        auth.idToken,
+        'websites',
+        websiteId
+      );
+      if (
+        !website ||
+        typeof website.ownerId !== 'string' ||
+        !website.ownerId.trim() ||
+        website.ownerId !== auth.uid
+      ) {
+        res.status(403).json({
+          error: 'You do not have permission to disconnect this website.',
+        });
+        return;
+      }
+
+      const existingMeta = await wpFsGetDocWithMeta<{ ownerId?: string; websiteId?: string }>(
+        auth.idToken,
+        'wpConnections',
+        websiteId
+      );
+      if (!existingMeta) {
+        res.json({ ok: true });
+        return;
+      }
+      if (
+        typeof existingMeta.data.ownerId !== 'string' ||
+        !existingMeta.data.ownerId.trim() ||
+        existingMeta.data.ownerId !== auth.uid ||
+        typeof existingMeta.data.websiteId !== 'string' ||
+        !existingMeta.data.websiteId.trim() ||
+        existingMeta.data.websiteId !== websiteId
+      ) {
+        res.status(403).json({
+          error: 'Connection ownership verification failed for disconnect.',
+        });
+        return;
+      }
+      if (!isValidFirestoreTimestamp(existingMeta.updateTime)) {
+        res.status(409).json({
+          error:
+            'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+          code: 'CONCURRENCY_METADATA_REQUIRED',
+        });
+        return;
+      }
+
+      await wpFsDeleteDoc(auth.idToken, 'wpConnections', websiteId, {
+        expectedUpdateTime: existingMeta.updateTime,
+        requireUpdateTime: true,
+      });
+      await wpFsWriteSyncLog(auth, {
         websiteId,
         channel: 'wordpress',
         action: 'Disconnect store credentials',
@@ -2915,7 +3982,75 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       });
       res.json({ ok: true });
     } catch (err) {
+      if (
+        err instanceof CredentialMaintenanceError ||
+        err instanceof WpCredentialStoreError ||
+        err instanceof FirebaseAdminError
+      ) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      if (isFirestoreConcurrencyMetadataError(err)) {
+        res.status(409).json({
+          error:
+            'Could not verify connection concurrency metadata (missing or invalid updateTime). Reload and retry.',
+          code: 'CONCURRENCY_METADATA_REQUIRED',
+        });
+        return;
+      }
+      if (isFirestoreConflictError(err)) {
+        res.status(409).json({
+          error: 'Connection changed concurrently during disconnect. Reload and retry.',
+          code: 'CONCURRENT_MODIFICATION',
+        });
+        return;
+      }
       res.status(500).json({ error: err instanceof Error ? err.message : 'Disconnect failed.' });
+    }
+  });
+
+  app.delete('/api/websites/:websiteId', requireFirebaseAuth, async (req, res) => {
+    try {
+      const websiteId = String(req.params.websiteId || '').trim();
+      if (!isValidFirestoreDocId(websiteId)) {
+        res.status(400).json({ error: 'Valid websiteId is required.' });
+        return;
+      }
+
+      const auth = req.firebaseAuth;
+      if (!auth || typeof auth.uid !== 'string' || !auth.uid.trim() || auth.uid.trim() !== auth.uid) {
+        res.status(401).json({ error: 'Authenticated Firebase user ID is required.' });
+        return;
+      }
+
+      const storageOpts = getWpStorageOptions();
+      const storageMode = resolveWpCredentialStorageMode(storageOpts);
+
+      if (storageMode !== 'authoritative') {
+        res.status(503).json({
+          error:
+            'Server-authoritative website deletion is only active when WP_CREDENTIAL_STORAGE_MODE=authoritative.',
+          code: 'WP_AUTHORITATIVE_STORAGE_REQUIRED',
+        });
+        return;
+      }
+
+      const result = await deleteWebsiteServerAuthoritative({
+        uid: auth.uid,
+        websiteId,
+        options: storageOpts,
+      });
+      res.json(result);
+    } catch (err) {
+      if (
+        err instanceof CredentialMaintenanceError ||
+        err instanceof WpCredentialStoreError ||
+        err instanceof FirebaseAdminError
+      ) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Website deletion failed.' });
     }
   });
 
@@ -2952,13 +4087,28 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         res.status(401).json({ error: 'Connect Google Search Console OAuth first.' });
         return;
       }
+      const auth = req.firebaseAuth!;
       const { websiteId, propertyUrl, days = 28 } = req.body as {
         websiteId?: string;
         propertyUrl?: string;
         days?: number;
       };
-      if (!websiteId || !propertyUrl) {
-        res.status(400).json({ error: 'websiteId and propertyUrl are required.' });
+      if (!websiteId || !propertyUrl || !/^[a-zA-Z0-9_-]{1,128}$/.test(websiteId)) {
+        res.status(400).json({ error: 'Valid websiteId and propertyUrl are required.' });
+        return;
+      }
+
+      const site = await fsGetDoc<{ ownerId: string; domain: string; url: string }>(
+        auth.idToken,
+        'websites',
+        websiteId
+      );
+      if (!site) {
+        res.status(404).json({ error: 'Website not found.' });
+        return;
+      }
+      if (site.ownerId !== auth.uid) {
+        res.status(403).json({ error: 'You do not have permission to sync Search Console for this website.' });
         return;
       }
 
@@ -3009,13 +4159,18 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       const totalImpressions = Math.trunc(dailyRows.reduce((s, r) => s + (r.impressions || 0), 0));
       const avgCtr =
         totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(2)) : 0;
-      const weightedPosSum = dailyRows.reduce(
-        (s, r) => s + (r.position || 0) * Math.max(1, r.impressions || 1),
+      const weightedRows = dailyRows.filter((r) => (r.impressions || 0) > 0);
+      const weightedPosSum = weightedRows.reduce(
+        (s, r) => s + (r.position || 0) * (r.impressions || 0),
         0
       );
-      const weightDenom = dailyRows.reduce((s, r) => s + Math.max(1, r.impressions || 1), 0);
+      const weightDenom = weightedRows.reduce((s, r) => s + (r.impressions || 0), 0);
       const avgPosition =
-        dailyRows.length > 0 ? Number((weightedPosSum / Math.max(1, weightDenom)).toFixed(1)) : 0;
+        weightDenom > 0
+          ? Number((weightedPosSum / weightDenom).toFixed(1))
+          : dailyRows.length > 0
+          ? Number((dailyRows.reduce((s, r) => s + (r.position || 0), 0) / dailyRows.length).toFixed(1))
+          : 0;
 
       const prevClicks = Math.trunc(prevSummaryRows.reduce((s, r) => s + (r.clicks || 0), 0));
       const prevImpressions = Math.trunc(
@@ -3073,7 +4228,6 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         position: Number((r.position || 0).toFixed(1)),
       }));
 
-      const auth = req.firebaseAuth!;
       const snapshotId = makeDocId('gsc');
       const snapshotPayload = {
         ownerId: auth.uid,
@@ -3167,8 +4321,8 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
         keywordIds?: string[];
         gscPropertyUrl?: string;
       };
-      if (!websiteId || !Array.isArray(keywordIds) || keywordIds.length === 0) {
-        res.status(400).json({ error: 'websiteId and keywordIds[] are required.' });
+      if (!websiteId || !/^[a-zA-Z0-9_-]{1,128}$/.test(websiteId) || !Array.isArray(keywordIds) || keywordIds.length === 0) {
+        res.status(400).json({ error: 'Valid websiteId and keywordIds[] are required.' });
         return;
       }
 
@@ -3184,13 +4338,17 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       }
 
       const auth = req.firebaseAuth!;
-      const site = await fsGetDoc<{ domain: string; url: string }>(
+      const site = await fsGetDoc<{ ownerId: string; domain: string; url: string }>(
         auth.idToken,
         'websites',
         websiteId
       );
       if (!site) {
         res.status(404).json({ error: 'Website not found.' });
+        return;
+      }
+      if (site.ownerId !== auth.uid) {
+        res.status(403).json({ error: 'You do not have permission to check rankings for this website.' });
         return;
       }
       const targetDomain = site.domain.replace(/^www\./, '').toLowerCase();
@@ -3254,7 +4412,10 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
       }> = [];
 
       for (const kwId of keywordIds.slice(0, 20)) {
+        if (typeof kwId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(kwId)) continue;
         const kwDoc = await fsGetDoc<{
+          ownerId: string;
+          websiteId: string;
           keyword: string;
           targetUrl?: string;
           country: string;
@@ -3264,7 +4425,7 @@ CRITICAL: NEVER claim or guess the competitor's Google ranking positions, organi
           bestPosition: number;
           history: Array<{ date: string; position: number; source: string }>;
         }>(auth.idToken, 'trackedKeywords', kwId);
-        if (!kwDoc) continue;
+        if (!kwDoc || kwDoc.ownerId !== auth.uid || kwDoc.websiteId !== websiteId) continue;
 
         let newPos = kwDoc.currentPosition || 0;
         let clicks = 0;
@@ -4127,6 +5288,144 @@ Rules:
         ...(attemptsSummary ? { modelAttempts: attemptsSummary } : {}),
       });
     }
+  });
+
+  registerArticleWriterRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.articleDeps?.geminiClient,
+      fsGetDoc: appOptions.articleDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.articleDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.articleDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.articleDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsDeleteDoc: appOptions.articleDeps?.fsDeleteDoc ?? wpFsDeleteDoc,
+      fsQueryByOwnerPaginated: appOptions.articleDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      endpointDeadlineMs: appOptions.articleDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
+  });
+
+  registerContentCalendarRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.calendarDeps?.geminiClient,
+      fsGetDoc: appOptions.calendarDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.calendarDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.calendarDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.calendarDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsDeleteDoc: appOptions.calendarDeps?.fsDeleteDoc ?? wpFsDeleteDoc,
+      fsQueryByOwnerPaginated: appOptions.calendarDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      endpointDeadlineMs: appOptions.calendarDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
+  });
+
+  registerContentManagementRoutes(app, {
+    requireFirebaseAuth,
+    deps: {
+      fsGetDoc: appOptions.contentManagementDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.contentManagementDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.contentManagementDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.contentManagementDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsDeleteDoc: appOptions.contentManagementDeps?.fsDeleteDoc ?? wpFsDeleteDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.contentManagementDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      wpLivePublishingEnabled:
+        appOptions.contentManagementDeps?.wpLivePublishingEnabled ?? wpLivePublishingEnabled,
+    },
+  });
+
+  registerCopilotRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.copilotDeps?.geminiClient,
+      fsGetDoc: appOptions.copilotDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.copilotDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.copilotDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.copilotDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsDeleteDoc: appOptions.copilotDeps?.fsDeleteDoc ?? wpFsDeleteDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.copilotDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      endpointDeadlineMs: appOptions.copilotDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
+  });
+
+  registerSearchConsoleRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      fetchFn: appOptions.searchConsoleDeps?.fetchFn,
+      fsGetDoc: appOptions.searchConsoleDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.searchConsoleDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.searchConsoleDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.searchConsoleDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.searchConsoleDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      fsWriteSyncLog: appOptions.searchConsoleDeps?.fsWriteSyncLog ?? wpFsWriteSyncLog,
+      syncCooldownMs: appOptions.searchConsoleDeps?.syncCooldownMs,
+      endpointDeadlineMs:
+        appOptions.searchConsoleDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+      perRequestTimeoutMs: appOptions.searchConsoleDeps?.perRequestTimeoutMs,
+      maxRetryAttempts: appOptions.searchConsoleDeps?.maxRetryAttempts,
+    },
+  });
+
+  registerContentRefreshRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.contentRefreshDeps?.geminiClient,
+      fsGetDoc: appOptions.contentRefreshDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.contentRefreshDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.contentRefreshDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.contentRefreshDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.contentRefreshDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      wpLivePublishingEnabled:
+        appOptions.contentRefreshDeps?.wpLivePublishingEnabled ?? wpLivePublishingEnabled,
+      endpointDeadlineMs:
+        appOptions.contentRefreshDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
+  });
+
+  registerInternalLinkingRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.internalLinkingDeps?.geminiClient,
+      fsGetDoc: appOptions.internalLinkingDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.internalLinkingDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.internalLinkingDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.internalLinkingDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.internalLinkingDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      extractSiteLinkGraphFn: appOptions.internalLinkingDeps?.extractSiteLinkGraphFn,
+      validatePublicHttpUrlFn: appOptions.internalLinkingDeps?.validatePublicHttpUrlFn,
+      wpLivePublishingEnabled:
+        appOptions.internalLinkingDeps?.wpLivePublishingEnabled ?? wpLivePublishingEnabled,
+      endpointDeadlineMs:
+        appOptions.internalLinkingDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
+  });
+
+  registerContentGapRoutes(app, {
+    requireFirebaseAuth,
+    aiLimiter,
+    deps: {
+      geminiClient: appOptions.contentGapDeps?.geminiClient,
+      fsGetDoc: appOptions.contentGapDeps?.fsGetDoc ?? wpFsGetDoc,
+      fsGetDocWithMeta: appOptions.contentGapDeps?.fsGetDocWithMeta ?? wpFsGetDocWithMeta,
+      fsCreateDoc: appOptions.contentGapDeps?.fsCreateDoc ?? wpFsCreateDoc,
+      fsUpdateDoc: appOptions.contentGapDeps?.fsUpdateDoc ?? wpFsUpdateDoc,
+      fsDeleteDoc: appOptions.contentGapDeps?.fsDeleteDoc ?? fsDeleteDoc,
+      fsQueryByOwnerPaginated:
+        appOptions.contentGapDeps?.fsQueryByOwnerPaginated ?? fsQueryByOwnerPaginated,
+      inspectPageRawFn: appOptions.contentGapDeps?.inspectPageRawFn,
+      validatePublicHttpUrlFn: appOptions.contentGapDeps?.validatePublicHttpUrlFn,
+      endpointDeadlineMs:
+        appOptions.contentGapDeps?.endpointDeadlineMs ?? optimizeEndpointDeadlineMs,
+    },
   });
 
   return app;

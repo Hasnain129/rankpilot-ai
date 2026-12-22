@@ -3,12 +3,37 @@ import { AppShell } from './components/layout/AppShell';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider, useToast } from './context/ToastContext';
+import { useArticleWriterData } from './hooks/useArticleWriterData';
+import { useContentCalendarData } from './hooks/useContentCalendarData';
+import { useContentGapData } from './hooks/useContentGapData';
+import { useContentManagementData } from './hooks/useContentManagementData';
+import { useContentRefreshData } from './hooks/useContentRefreshData';
+import { useCopilotData } from './hooks/useCopilotData';
+import { useInternalLinkingData } from './hooks/useInternalLinkingData';
+import { useSearchConsoleData } from './hooks/useSearchConsoleData';
 import { useWorkspaceData } from './hooks/useWorkspaceData';
-import { CrawledPageSummary, NavSection, Website } from './types';
+import { apiFetch } from './lib/apiClient';
+import {
+  ArticleType,
+  ContentCalendarItem,
+  ContentGapDashboardPrefill,
+  CopilotModuleAction,
+  CrawledPageSummary,
+  NavSection,
+  SeoArticle,
+  Website,
+} from './types';
+import { AiCopilotView } from './views/AiCopilotView';
 import { AiRecommendationsView } from './views/AiRecommendationsView';
+import { ArticleWriterPrefill, ArticleWriterView } from './views/ArticleWriterView';
 import { AuthView } from './views/AuthView';
+import { CalendarCreationPrefill, ContentCalendarView } from './views/ContentCalendarView';
+import { ContentGapView } from './views/ContentGapView';
+import { ContentManagementView } from './views/ContentManagementView';
+import { ContentRefreshPrefill, ContentRefreshView } from './views/ContentRefreshView';
 import { DashboardView } from './views/DashboardView';
 import { Ga4IntegrationView } from './views/Ga4IntegrationView';
+import { InternalLinkingPrefill, InternalLinkingView } from './views/InternalLinkingView';
 import { KeywordResearchView } from './views/KeywordResearchView';
 import { LandingPageView } from './views/LandingPageView';
 import {
@@ -115,6 +140,50 @@ function WorkspaceApp() {
 
   const [route, setRoute] = useState<AppRoute>(() => resolveRouteFromLocation());
   const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const articleData = useArticleWriterData({
+    enabled: Boolean(user && route === '/dashboard' && activeSection === 'article-writer'),
+  });
+  const calendarData = useContentCalendarData({
+    enabled: Boolean(user && route === '/dashboard' && activeSection === 'content-calendar'),
+  });
+  const contentManagementData = useContentManagementData({
+    enabled: Boolean(user && route === '/dashboard' && activeSection === 'content-management'),
+  });
+  const contentRefreshData = useContentRefreshData({
+    enabled: Boolean(
+      user &&
+        route === '/dashboard' &&
+        (activeSection === 'content-refresh' || activeSection === 'seo-reports')
+    ),
+  });
+  const internalLinkingData = useInternalLinkingData({
+    enabled: Boolean(
+      user &&
+        route === '/dashboard' &&
+        (activeSection === 'internal-linking' || activeSection === 'seo-reports')
+    ),
+  });
+  const contentGapData = useContentGapData({
+    enabled: Boolean(
+      user &&
+        route === '/dashboard' &&
+        (activeSection === 'content-gap' || activeSection === 'seo-reports')
+    ),
+  });
+  const copilotData = useCopilotData({
+    enabled: Boolean(user && route === '/dashboard' && activeSection === 'ai-copilot'),
+  });
+  const searchConsoleData = useSearchConsoleData({
+    enabled: Boolean(
+      user &&
+        route === '/dashboard' &&
+        (activeSection === 'dashboard' ||
+          activeSection === 'search-console' ||
+          activeSection === 'rank-tracker' ||
+          activeSection === 'seo-reports' ||
+          activeSection === 'keyword-research')
+    ),
+  });
   const [selectedWebsiteId, setSelectedWebsiteId] = useState<string>('all');
   const [showAddWebsiteModal, setShowAddWebsiteModal] = useState(false);
 
@@ -130,6 +199,14 @@ function WorkspaceApp() {
     selectedOptId: '',
   });
   const [technicalPrefillUrl, setTechnicalPrefillUrl] = useState<string | undefined>(undefined);
+  const [articlePrefill, setArticlePrefill] = useState<ArticleWriterPrefill | null>(null);
+  const [calendarPrefill, setCalendarPrefill] = useState<CalendarCreationPrefill | null>(null);
+  const [contentRefreshPrefill, setContentRefreshPrefill] =
+    useState<ContentRefreshPrefill | null>(null);
+  const [internalLinkingPrefill, setInternalLinkingPrefill] =
+    useState<InternalLinkingPrefill | null>(null);
+  const [contentGapPrefill, setContentGapPrefill] =
+    useState<ContentGapDashboardPrefill | null>(null);
 
   const navigate = useCallback((targetPath: string, replace = false) => {
     if (typeof window === 'undefined') return;
@@ -266,6 +343,130 @@ function WorkspaceApp() {
     setActiveSection('on-page-seo');
   };
 
+  const handleWriteArticleFromKeyword = (keyword: string, suggestedTitle?: string) => {
+    const activeWebsiteId = selectedWebsiteId !== 'all' ? selectedWebsiteId : data.websites[0]?.id || null;
+    setArticlePrefill({
+      keyword,
+      topic: suggestedTitle || keyword,
+      websiteId: activeWebsiteId,
+    });
+    setActiveSection('article-writer');
+  };
+
+  const handleAddKeywordToCalendar = (prefill: CalendarCreationPrefill) => {
+    setCalendarPrefill(prefill);
+    setActiveSection('content-calendar');
+  };
+
+  const handleOpenArticleFromCalendar = (calItem: ContentCalendarItem) => {
+    setArticlePrefill({
+      keyword: calItem.primaryKeyword,
+      topic: calItem.title,
+      websiteId: calItem.websiteId,
+      secondaryKeywords: calItem.secondaryKeywords,
+      contentType: calItem.contentType,
+      targetWordCount: calItem.targetWordCount,
+      language: calItem.language,
+      country: calItem.country,
+      searchIntent: calItem.searchIntent,
+      calendarItemId: calItem.id,
+      ...(calItem.linkedArticleId ? { existingArticleId: calItem.linkedArticleId } : {}),
+    });
+    setActiveSection('article-writer');
+  };
+
+  const handleArticleSyncedFromWriter = useCallback(
+    async (
+      article: SeoArticle,
+      calendarItemId?: string,
+      syncedCalendarItems?: ContentCalendarItem[]
+    ) => {
+      articleData.upsertLocalArticle(article);
+      contentManagementData.upsertLocalArticle(article);
+
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+        if (!calendarItemId || syncedCalendarItems.some((item) => item.id === calendarItemId)) {
+          return;
+        }
+      }
+
+      if (!calendarItemId) return;
+
+      try {
+        const existingCal = calendarData.items.find((c) => c.id === calendarItemId);
+        const resp = await apiFetch<{ item: ContentCalendarItem }>(
+          `/api/calendar/${encodeURIComponent(calendarItemId)}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              linkedArticleId: article.id,
+              syncStatusFromArticle: true,
+              ...(existingCal?.revision !== undefined ? { expectedRevision: existingCal.revision } : {}),
+              ...(existingCal?.updateTime ? { expectedUpdateTime: existingCal.updateTime } : {}),
+            }),
+          }
+        );
+        if (resp.item) {
+          calendarData.upsertLocalItem(resp.item);
+          contentManagementData.upsertLocalCalendarItems([resp.item]);
+        }
+      } catch (err) {
+        toast({
+          title: 'Article saved, calendar sync pending',
+          description:
+            err instanceof Error
+              ? err.message
+              : 'Could not update linked calendar item automatically.',
+          variant: 'info',
+        });
+      }
+    },
+    [articleData, calendarData, contentManagementData, toast]
+  );
+
+  const handleArticleDeletedFromWriter = useCallback(
+    (articleId: string, syncedCalendarItems?: ContentCalendarItem[]) => {
+      articleData.removeLocalArticle(articleId);
+      contentManagementData.removeLocalArticle(articleId);
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+      }
+    },
+    [articleData, calendarData, contentManagementData]
+  );
+
+  const handleArticleSyncedFromContentManagement = useCallback(
+    (article: SeoArticle, syncedCalendarItems?: ContentCalendarItem[]) => {
+      articleData.upsertLocalArticle(article);
+      contentManagementData.upsertLocalArticle(article);
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+      }
+    },
+    [articleData, calendarData, contentManagementData]
+  );
+
+  const handleOpenExistingArticleInWriter = useCallback((article: SeoArticle) => {
+    setArticlePrefill({
+      keyword: article.primaryKeyword,
+      topic: article.title,
+      websiteId: article.websiteId,
+      existingArticleId: article.id,
+      ...(article.sourceCalendarItemId ? { calendarItemId: article.sourceCalendarItemId } : {}),
+    });
+    setActiveSection('article-writer');
+  }, []);
+
   const handleOptimizeUrlFromGsc = (url: string, websiteId: string, query?: string) => {
     setSelectedWebsiteId(websiteId);
     setOptimizePrefill({
@@ -294,6 +495,63 @@ function WorkspaceApp() {
     setActiveSection('rank-tracker');
   };
 
+  const handleAuditUrlFromGsc = (url: string, websiteId: string) => {
+    setSelectedWebsiteId(websiteId);
+    setScanTargetUrl(url);
+    setActiveSection('website-audit');
+  };
+
+  const handleWriteArticleFromGsc = (keyword: string, url: string, websiteId: string) => {
+    setSelectedWebsiteId(websiteId);
+    setArticlePrefill({
+      keyword,
+      topic: url ? `${keyword} (${url})` : keyword,
+      websiteId,
+    });
+    setActiveSection('article-writer');
+  };
+
+  const handleOpenContentManagementFromGsc = (websiteId: string) => {
+    setSelectedWebsiteId(websiteId);
+    setActiveSection('content-management');
+  };
+
+  const handleOpenContentRefresh = (params: {
+    websiteId: string;
+    url: string;
+    keyword?: string;
+    title?: string;
+  }) => {
+    if (params.websiteId) {
+      setSelectedWebsiteId(params.websiteId);
+    }
+    setContentRefreshPrefill({
+      websiteId: params.websiteId,
+      targetUrl: params.url,
+      keyword: params.keyword,
+      title: params.title,
+    });
+    setActiveSection('content-refresh');
+  };
+
+  const handleOpenInternalLinking = (params?: {
+    websiteId?: string;
+    url?: string;
+    keyword?: string;
+    focusFilter?: InternalLinkingPrefill['focusFilter'];
+  }) => {
+    if (params?.websiteId && params.websiteId !== 'all') {
+      setSelectedWebsiteId(params.websiteId);
+    }
+    setInternalLinkingPrefill({
+      websiteId: params?.websiteId || (selectedWebsiteId !== 'all' ? selectedWebsiteId : undefined),
+      targetUrl: params?.url,
+      keyword: params?.keyword,
+      focusFilter: params?.focusFilter,
+    });
+    setActiveSection('internal-linking');
+  };
+
   const handleRecommendationTarget = (section: NavSection, url?: string) => {
     if (section === 'technical-seo') {
       setTechnicalPrefillUrl(url);
@@ -308,6 +566,85 @@ function WorkspaceApp() {
       setOnPageInitialTab('drafts');
     }
     setActiveSection(section);
+  };
+
+  const handleCopilotModuleAction = (action: CopilotModuleAction, targetWebsiteId: string) => {
+    if (targetWebsiteId && targetWebsiteId !== 'all') {
+      setSelectedWebsiteId(targetWebsiteId);
+    }
+    const effectiveSiteId =
+      targetWebsiteId && targetWebsiteId !== 'all'
+        ? targetWebsiteId
+        : resolvedWebsiteId || null;
+    const kw =
+      action.prefill?.keyword ||
+      action.prefill?.primaryKeyword ||
+      (action.targetUrlOrKeyword && !/^https?:\/\//i.test(action.targetUrlOrKeyword)
+        ? action.targetUrlOrKeyword
+        : '');
+    const targetUrl =
+      action.prefill?.targetUrl ||
+      (action.targetUrlOrKeyword && /^https?:\/\//i.test(action.targetUrlOrKeyword)
+        ? action.targetUrlOrKeyword
+        : '');
+    const topicTitle = action.prefill?.topic || action.prefill?.title || action.description;
+
+    if (action.targetModule === 'article-writer') {
+      setArticlePrefill({
+        keyword: kw || topicTitle || 'seo optimization',
+        topic: topicTitle || kw,
+        websiteId: effectiveSiteId,
+        ...(action.prefill?.contentType ? { contentType: action.prefill.contentType } : {}),
+      });
+      setActiveSection('article-writer');
+      return;
+    }
+
+    if (action.targetModule === 'content-calendar') {
+      handleAddKeywordToCalendar({
+        primaryKeyword: kw || topicTitle || 'seo topic',
+        title: topicTitle || kw || 'New Content Idea',
+        websiteId: effectiveSiteId,
+        ...(action.prefill?.contentType ? { contentType: action.prefill.contentType } : {}),
+      });
+      return;
+    }
+
+    if (action.targetModule === 'on-page-seo') {
+      handleSendKeywordToOnPageSeo(kw || topicTitle, targetUrl || undefined);
+      return;
+    }
+
+    if (action.targetModule === 'content-refresh') {
+      handleOpenContentRefresh({
+        websiteId: effectiveSiteId || '',
+        url: targetUrl,
+        keyword: kw,
+        title: topicTitle,
+      });
+      return;
+    }
+
+    if (action.targetModule === 'internal-linking') {
+      handleOpenInternalLinking({
+        websiteId: effectiveSiteId || undefined,
+        url: targetUrl || undefined,
+        keyword: kw || undefined,
+      });
+      return;
+    }
+
+    if (action.targetModule === 'content-gap') {
+      setContentGapPrefill({
+        websiteId: effectiveSiteId || undefined,
+        topic: topicTitle || undefined,
+        keyword: kw || undefined,
+      });
+      setActiveSection('content-gap');
+      return;
+    }
+
+    handleRecommendationTarget(action.targetModule, targetUrl || undefined);
   };
 
   return (
@@ -326,6 +663,8 @@ function WorkspaceApp() {
           siteCrawls={data.siteCrawls}
           seoOptimizations={data.seoOptimizations}
           gscSnapshots={data.gscSnapshots}
+          gscHistoricalSnapshots={searchConsoleData.historicalSnapshots}
+          gscPerformanceAlerts={searchConsoleData.alerts}
           analyticsSnapshots={data.analyticsSnapshots}
           trackedKeywords={data.trackedKeywords}
           technicalSnapshots={data.technicalSnapshots}
@@ -348,6 +687,9 @@ function WorkspaceApp() {
           onSaveAudit={data.saveSeoAudit}
           onAddWebsitePrompt={handleQuickAddWebsite}
           onSendPageToOptimizer={handleSendPageToOptimizer}
+          onOpenInternalLinking={(page, websiteId) =>
+            handleOpenInternalLinking({ websiteId, url: page.url })
+          }
         />
       )}
 
@@ -362,7 +704,16 @@ function WorkspaceApp() {
           onAssignKeywordToPage={data.assignKeywordToPage}
           onDeleteProject={data.deleteKeywordProject}
           onSendToOnPageSeo={handleSendKeywordToOnPageSeo}
+          onWriteArticleWithKeyword={handleWriteArticleFromKeyword}
+          onAddToCalendar={handleAddKeywordToCalendar}
           onAddTrackedKeyword={data.addTrackedKeyword}
+          onOpenInternalLinking={(params) =>
+            handleOpenInternalLinking({
+              websiteId: params.websiteId,
+              url: params.url,
+              keyword: params.keyword,
+            })
+          }
         />
       )}
 
@@ -371,10 +722,12 @@ function WorkspaceApp() {
           websites={data.websites}
           trackedKeywords={data.trackedKeywords}
           gscSnapshots={data.gscSnapshots}
+          historicalSnapshots={searchConsoleData.historicalSnapshots}
           selectedWebsiteId={selectedWebsiteId}
           onAddTrackedKeyword={data.addTrackedKeyword}
           onDeleteTrackedKeyword={data.deleteTrackedKeyword}
           onAddWebsitePrompt={handleQuickAddWebsite}
+          onOpenInternalLinking={(params) => handleOpenInternalLinking(params)}
         />
       )}
 
@@ -399,6 +752,259 @@ function WorkspaceApp() {
           onDeleteOptimization={data.deleteOptimization}
           onSaveAudit={data.saveSeoAudit}
           onAddWebsitePrompt={handleQuickAddWebsite}
+          onOpenInternalLinking={(params) => handleOpenInternalLinking(params)}
+        />
+      )}
+
+      {activeSection === 'article-writer' && (
+        <ArticleWriterView
+          websites={data.websites}
+          articles={articleData.articles}
+          keywordProjects={data.keywordProjects}
+          trackedKeywords={data.trackedKeywords}
+          wpEntities={data.wpEntities}
+          siteCrawls={data.siteCrawls}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={articleData.loading}
+          error={articleData.error}
+          permissionDenied={articleData.permissionDenied}
+          onRetryLoad={articleData.retry}
+          onArticleSynced={handleArticleSyncedFromWriter}
+          onArticleDeleted={handleArticleDeletedFromWriter}
+          prefill={articlePrefill}
+          onClearPrefill={() => setArticlePrefill(null)}
+          onOpenInternalLinking={(params) => handleOpenInternalLinking(params)}
+        />
+      )}
+
+      {activeSection === 'content-calendar' && (
+        <ContentCalendarView
+          websites={data.websites}
+          items={calendarData.items}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={calendarData.loading}
+          error={calendarData.error}
+          permissionDenied={calendarData.permissionDenied}
+          onRetryLoad={calendarData.retry}
+          onItemSynced={calendarData.upsertLocalItem}
+          onItemDeleted={calendarData.removeLocalItem}
+          onWriteArticle={handleOpenArticleFromCalendar}
+          prefill={calendarPrefill}
+          onClearPrefill={() => setCalendarPrefill(null)}
+        />
+      )}
+
+      {activeSection === 'content-management' && (
+        <ContentManagementView
+          websites={data.websites}
+          articles={contentManagementData.articles}
+          calendarItems={contentManagementData.calendarItems}
+          wpConnections={data.wpConnections}
+          wpEntities={data.wpEntities}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={contentManagementData.loading}
+          error={contentManagementData.error}
+          permissionDenied={contentManagementData.permissionDenied}
+          onRetryLoad={contentManagementData.retry}
+          onArticleSynced={handleArticleSyncedFromContentManagement}
+          onArticleDeleted={handleArticleDeletedFromWriter}
+          onOpenInWriter={handleOpenExistingArticleInWriter}
+          onNavigateToCalendar={() => setActiveSection('content-calendar')}
+          onOpenInternalLinking={(params) => handleOpenInternalLinking(params)}
+        />
+      )}
+
+      {activeSection === 'content-refresh' && (
+        <ContentRefreshView
+          websites={data.websites}
+          tasks={contentRefreshData.tasks}
+          revisionsByTask={contentRefreshData.revisionsByTask}
+          candidates={contentRefreshData.candidates}
+          globalNotices={contentRefreshData.globalNotices}
+          unavailableModules={contentRefreshData.unavailableModules}
+          thresholds={contentRefreshData.thresholds}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={contentRefreshData.loading}
+          candidatesLoading={contentRefreshData.candidatesLoading}
+          error={contentRefreshData.error}
+          candidatesError={contentRefreshData.candidatesError}
+          permissionDenied={contentRefreshData.permissionDenied}
+          onRetryLoad={contentRefreshData.retry}
+          onFetchCandidates={contentRefreshData.fetchCandidates}
+          onTaskSynced={contentRefreshData.upsertLocalTask}
+          onAddWebsitePrompt={handleQuickAddWebsite}
+          prefill={contentRefreshPrefill}
+          onClearPrefill={() => setContentRefreshPrefill(null)}
+          onHandoffToModule={({ targetModule, websiteId, targetUrl, keyword, title, task }) => {
+            if (websiteId) setSelectedWebsiteId(websiteId);
+            if (targetModule === 'content-calendar') {
+              handleAddKeywordToCalendar({
+                websiteId,
+                primaryKeyword: keyword || title || 'content refresh',
+                title: title || 'Content Refresh',
+                origin: 'manual',
+                sourceNotice: targetUrl ? `Refresh target: ${targetUrl}` : undefined,
+              });
+              return;
+            }
+            if (targetModule === 'article-writer') {
+              setArticlePrefill({
+                websiteId,
+                keyword: keyword || title || 'content refresh',
+                topic: title || targetUrl || 'Content Refresh',
+                ...(task?.linkedArticleId ? { existingArticleId: task.linkedArticleId } : {}),
+                ...(task?.linkedCalendarItemId
+                  ? { calendarItemId: task.linkedCalendarItemId }
+                  : {}),
+              });
+              setActiveSection('article-writer');
+              return;
+            }
+            if (targetModule === 'on-page-seo') {
+              handleOptimizeUrlFromGsc(targetUrl || '', websiteId, keyword);
+              return;
+            }
+            if (targetModule === 'website-audit') {
+              handleAuditUrlFromGsc(targetUrl || '', websiteId);
+              return;
+            }
+            if (targetModule === 'internal-linking') {
+              handleOpenInternalLinking({ websiteId, url: targetUrl, keyword });
+              return;
+            }
+            setActiveSection(targetModule);
+          }}
+        />
+      )}
+
+      {activeSection === 'internal-linking' && (
+        <InternalLinkingView
+          websites={data.websites}
+          graphs={internalLinkingData.graphs}
+          recommendations={internalLinkingData.recommendations}
+          revisionsByRec={internalLinkingData.revisionsByRec}
+          wpConnections={data.wpConnections}
+          wpEntities={data.wpEntities}
+          siteCrawls={data.siteCrawls}
+          keywordProjects={data.keywordProjects}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={internalLinkingData.loading}
+          error={internalLinkingData.error}
+          permissionDenied={internalLinkingData.permissionDenied}
+          onRetryLoad={internalLinkingData.retry}
+          onGraphSynced={internalLinkingData.upsertLocalGraph}
+          onRecommendationSynced={internalLinkingData.upsertLocalRecommendation}
+          onRevisionSynced={internalLinkingData.upsertLocalRevision}
+          onAddWebsitePrompt={handleQuickAddWebsite}
+          prefill={internalLinkingPrefill}
+          onClearPrefill={() => setInternalLinkingPrefill(null)}
+          onHandoffToModule={({ targetModule, websiteId, targetUrl, keyword, title }) => {
+            if (websiteId) setSelectedWebsiteId(websiteId);
+            if (targetModule === 'article-writer') {
+              setArticlePrefill({
+                websiteId,
+                keyword: keyword || title || 'internal link article',
+                topic: title || targetUrl || 'Internal Linking Topic',
+              });
+              setActiveSection('article-writer');
+              return;
+            }
+            if (targetModule === 'content-refresh') {
+              handleOpenContentRefresh({
+                websiteId,
+                url: targetUrl || '',
+                keyword,
+                title,
+              });
+              return;
+            }
+            if (targetModule === 'on-page-seo') {
+              handleOptimizeUrlFromGsc(targetUrl || '', websiteId, keyword);
+              return;
+            }
+            if (targetModule === 'website-audit') {
+              handleAuditUrlFromGsc(targetUrl || '', websiteId);
+              return;
+            }
+            setActiveSection(targetModule);
+          }}
+        />
+      )}
+
+      {activeSection === 'content-gap' && (
+        <ContentGapView
+          websites={data.websites}
+          analyses={contentGapData.analyses}
+          clusters={contentGapData.clusters}
+          recommendations={contentGapData.recommendations}
+          wpEntities={data.wpEntities}
+          siteCrawls={data.siteCrawls}
+          keywordProjects={data.keywordProjects}
+          trackedKeywords={data.trackedKeywords}
+          articles={articleData.articles}
+          calendarItems={calendarData.items}
+          refreshTasks={contentRefreshData.tasks}
+          internalLinkGraphs={internalLinkingData.graphs}
+          selectedWebsiteId={selectedWebsiteId}
+          loading={contentGapData.loading}
+          error={contentGapData.error}
+          permissionDenied={contentGapData.permissionDenied}
+          onRetryLoad={contentGapData.retry}
+          onAnalysisSynced={contentGapData.upsertLocalAnalysis}
+          onClusterSynced={contentGapData.upsertLocalCluster}
+          onClusterRemoved={contentGapData.removeLocalCluster}
+          onRecommendationSynced={contentGapData.upsertLocalRecommendation}
+          onCalendarItemSynced={calendarData.upsertLocalItem}
+          onAddWebsitePrompt={handleQuickAddWebsite}
+          prefill={contentGapPrefill}
+          onClearPrefill={() => setContentGapPrefill(null)}
+          onHandoffToModule={({ targetModule, websiteId, targetUrl, keyword, title, contentType, recommendation }) => {
+            if (websiteId) setSelectedWebsiteId(websiteId);
+            if (targetModule === 'article-writer') {
+              setArticlePrefill({
+                websiteId,
+                keyword: keyword || title || 'content gap topic',
+                topic: title || keyword || 'Content Gap Article',
+                ...(contentType ? { contentType: contentType as ArticleType } : {}),
+                ...(recommendation?.linkedArticleId
+                  ? { existingArticleId: recommendation.linkedArticleId }
+                  : {}),
+                ...(recommendation?.linkedCalendarItemId
+                  ? { calendarItemId: recommendation.linkedCalendarItemId }
+                  : {}),
+              });
+              setActiveSection('article-writer');
+              return;
+            }
+            if (targetModule === 'content-calendar') {
+              handleAddKeywordToCalendar({
+                websiteId,
+                primaryKeyword: keyword || title || 'content gap topic',
+                title: title || keyword || 'Content Strategy Topic',
+                ...(contentType ? { contentType: contentType as ContentCalendarItem['contentType'] } : {}),
+                origin: 'ai_plan',
+              });
+              return;
+            }
+            if (targetModule === 'content-refresh') {
+              handleOpenContentRefresh({
+                websiteId,
+                url: targetUrl || '',
+                keyword,
+                title,
+              });
+              return;
+            }
+            if (targetModule === 'internal-linking') {
+              handleOpenInternalLinking({
+                websiteId,
+                url: targetUrl,
+                keyword,
+              });
+              return;
+            }
+            setActiveSection(targetModule);
+          }}
         />
       )}
 
@@ -430,16 +1036,44 @@ function WorkspaceApp() {
         />
       )}
 
+      {activeSection === 'ai-copilot' && (
+        <AiCopilotView
+          websites={data.websites}
+          conversations={copilotData.conversations}
+          messagesByConversation={copilotData.messagesByConversation}
+          selectedWebsiteId={selectedWebsiteId}
+          onSelectWebsite={setSelectedWebsiteId}
+          loading={copilotData.loading}
+          error={copilotData.error}
+          permissionDenied={copilotData.permissionDenied}
+          onRetryLoad={copilotData.retry}
+          onConversationSynced={copilotData.upsertLocalConversation}
+          onConversationRemoved={copilotData.removeLocalConversation}
+          onSetConversationMessages={copilotData.setConversationMessages}
+          onMessageSynced={copilotData.upsertLocalMessage}
+          onLaunchModuleAction={handleCopilotModuleAction}
+          onAddWebsitePrompt={handleQuickAddWebsite}
+        />
+      )}
+
       {activeSection === 'seo-reports' && (
         <SeoReportsView
           websites={data.websites}
           seoAudits={data.seoAudits}
           siteCrawls={data.siteCrawls}
           gscSnapshots={data.gscSnapshots}
+          gscHistoricalSnapshots={searchConsoleData.historicalSnapshots}
+          gscPerformanceAlerts={searchConsoleData.alerts}
           analyticsSnapshots={data.analyticsSnapshots}
           trackedKeywords={data.trackedKeywords}
           technicalSnapshots={data.technicalSnapshots}
           seoRecommendations={data.seoRecommendations}
+          refreshTasks={contentRefreshData.tasks}
+          internalLinkGraphs={internalLinkingData.graphs}
+          internalLinkRecommendations={internalLinkingData.recommendations}
+          contentGapAnalyses={contentGapData.analyses}
+          topicClusters={contentGapData.clusters}
+          contentGapRecommendations={contentGapData.recommendations}
           selectedWebsiteId={selectedWebsiteId}
           onAddWebsitePrompt={handleQuickAddWebsite}
         />
@@ -465,10 +1099,31 @@ function WorkspaceApp() {
         <SearchConsoleView
           websites={data.websites}
           gscSnapshots={data.gscSnapshots}
+          historicalSnapshots={searchConsoleData.historicalSnapshots}
+          propertyMappings={searchConsoleData.propertyMappings}
+          alerts={searchConsoleData.alerts}
+          analyticsSnapshots={data.analyticsSnapshots}
+          monitoringLoading={searchConsoleData.loading}
+          monitoringError={searchConsoleData.error}
+          monitoringPermissionDenied={searchConsoleData.permissionDenied}
+          onRetryMonitoring={searchConsoleData.retry}
+          onMappingSaved={searchConsoleData.upsertLocalMapping}
+          onSyncCompleted={({ snapshot, mapping, alerts }) => {
+            searchConsoleData.upsertLocalSnapshot(snapshot);
+            if (mapping) searchConsoleData.upsertLocalMapping(mapping);
+            if (alerts.length > 0) searchConsoleData.upsertLocalAlerts(alerts);
+          }}
+          onAlertUpdated={searchConsoleData.upsertLocalAlert}
           selectedWebsiteId={selectedWebsiteId}
           onAddWebsitePrompt={handleQuickAddWebsite}
           onOptimizeUrl={handleOptimizeUrlFromGsc}
           onTrackKeyword={handleTrackKeywordFromGsc}
+          onAuditUrl={handleAuditUrlFromGsc}
+          onWriteArticle={handleWriteArticleFromGsc}
+          onOpenContentManagement={handleOpenContentManagementFromGsc}
+          onOpenContentRefresh={handleOpenContentRefresh}
+          onOpenInternalLinking={(params) => handleOpenInternalLinking(params)}
+          onNavigateToSection={setActiveSection}
         />
       )}
 

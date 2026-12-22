@@ -1,5 +1,11 @@
-import * as cheerio from 'cheerio';
 import { safePublicFetch, validatePublicHttpUrl } from './crawler.ts';
+import {
+  HTML_PARSE_MAX_BYTES,
+  RESPONSE_LIMITS,
+  ResponseTooLargeError,
+  loadSafeHtml,
+  readResponseTextWithLimit,
+} from './safeHtml.ts';
 import type { WritableOptimizationFieldKey } from '../src/types/index.ts';
 
 export type DetectedSeoPlugin = 'rank_math' | 'yoast' | 'none';
@@ -47,7 +53,10 @@ function stripHtmlSummary(html: string, maxLen = 25000): string {
 
 function countHtmlMissingAlts(html: string): { total: number; missing: number } {
   if (!html) return { total: 0, missing: 0 };
-  const $ = cheerio.load(html);
+  const $ = loadSafeHtml(html, {
+    maxBytes: HTML_PARSE_MAX_BYTES.fragmentHtml,
+    label: 'WordPress HTML fragment',
+  });
   let total = 0;
   let missing = 0;
   $('img').each((_, el) => {
@@ -128,7 +137,11 @@ async function wpFetchJson(
       },
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
-    const rawText = await res.text();
+    const rawText = await readResponseTextWithLimit(res, {
+      maxBytes: RESPONSE_LIMITS.wpApiJson,
+      signal: ctrl.signal,
+      label: 'WordPress API response',
+    });
     let data: unknown = null;
     try {
       data = rawText ? JSON.parse(rawText) : null;
@@ -266,7 +279,18 @@ export async function importWordPressCatalog(params: {
             : [];
           const missingImageAlts = images.filter((img) => !img.alt || !img.alt.trim()).length;
           const descHtml = String(raw.description || '');
-          const htmlImgs = countHtmlMissingAlts(descHtml);
+          let htmlImgs = { total: 0, missing: 0 };
+          try {
+            htmlImgs = countHtmlMissingAlts(descHtml);
+          } catch (err) {
+            if (err instanceof ResponseTooLargeError) {
+              warnings.push(
+                `Product ${String(raw.id)}: skipped inline image alt scan (${err.message})`
+              );
+            } else {
+              throw err;
+            }
+          }
           const seo = extractSeoMeta(raw, params.preferredPlugin);
 
           entities.push({
@@ -345,7 +369,18 @@ export async function importWordPressCatalog(params: {
             const contentObj = raw.content as { raw?: string; rendered?: string } | undefined;
             const excerptObj = raw.excerpt as { raw?: string; rendered?: string } | undefined;
             const bodyHtml = String(contentObj?.raw || contentObj?.rendered || '');
-            const imgs = countHtmlMissingAlts(bodyHtml);
+            let imgs = { total: 0, missing: 0 };
+            try {
+              imgs = countHtmlMissingAlts(bodyHtml);
+            } catch (err) {
+              if (err instanceof ResponseTooLargeError) {
+                warnings.push(
+                  `${entityType} ${String(raw.id)}: skipped inline image alt scan (${err.message})`
+                );
+              } else {
+                throw err;
+              }
+            }
             const seo = extractSeoMeta(raw, params.preferredPlugin);
 
             entities.push({

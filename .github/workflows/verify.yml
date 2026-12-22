@@ -1,0 +1,74 @@
+name: Verify RankPilot AI
+
+# Verification-only workflow. Does not deploy, push, access production secrets,
+# or connect to any production Firebase project.
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Regression, Rules Emulator & Audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Java 21 (Temurin) for Firestore emulator
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Print toolchain versions
+        run: |
+          node -v
+          bun -v
+          java -version
+          ./tools/firebase-emulator/node_modules/.bin/firebase --version || true
+
+      - name: 1. Frozen application dependency installation
+        run: bun install --frozen-lockfile
+
+      - name: 2. Frozen emulator tooling installation
+        run: bun install --frozen-lockfile --cwd tools/firebase-emulator
+
+      - name: 3. TypeScript checking
+        run: bun run typecheck
+
+      - name: 4. Production build
+        run: bun run build
+
+      - name: 5. Complete application regression tests
+        run: bun run test
+
+      - name: 6. Active Firestore rules emulator tests
+        run: bun run test:rules
+
+      - name: 7. Authoritative candidate Firestore rules emulator tests
+        run: bun run test:rules:candidate
+
+      - name: 8. Application production dependency audit (report only)
+        continue-on-error: true
+        run: bun run audit:prod
+
+      - name: 9. Application full dependency audit (report only)
+        continue-on-error: true
+        run: bun run audit:app
+
+      - name: 10. Isolated emulator tooling dependency audit (report only)
+        continue-on-error: true
+        run: bun run audit:emulator

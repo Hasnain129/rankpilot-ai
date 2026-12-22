@@ -126,6 +126,7 @@ interface OptimizationCenterViewProps {
     audit: Omit<SeoAudit, 'id' | 'ownerId' | 'websiteId' | 'createdAt'>
   ) => Promise<void>;
   onAddWebsitePrompt: () => void;
+  onOpenInternalLinking?: (params: { websiteId?: string; url?: string; keyword?: string }) => void;
 }
 
 type StatusFilter = 'all' | SeoOptimization['status'];
@@ -194,6 +195,7 @@ export function OptimizationCenterView({
   onDeleteOptimization,
   onSaveAudit,
   onAddWebsitePrompt,
+  onOpenInternalLinking,
 }: OptimizationCenterViewProps) {
   const { toast } = useToast();
 
@@ -1455,8 +1457,24 @@ export function OptimizationCenterView({
           current: 'Existing outbound internal links',
           recommended:
             selectedOpt.internalLinksSuggested.length === 0 ? (
-              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
-                No internal link recommendations generated.
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400">
+                <div>No internal link recommendations generated.</div>
+                {onOpenInternalLinking && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenInternalLinking({
+                        websiteId: selectedOpt.websiteId,
+                        url: selectedOpt.targetUrl,
+                        keyword: selectedOpt.targetKeyword,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                  >
+                    <Link2 className="h-3 w-3" />
+                    Analyze in Internal Linking Automation
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-800/40">
@@ -1478,6 +1496,24 @@ export function OptimizationCenterView({
                     </div>
                   </div>
                 ))}
+                {onOpenInternalLinking && (
+                  <div className="pt-1 border-t border-slate-200 dark:border-slate-700">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenInternalLinking({
+                          websiteId: selectedOpt.websiteId,
+                          url: selectedOpt.targetUrl,
+                          keyword: selectedOpt.targetKeyword,
+                        })
+                      }
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                    >
+                      <Link2 className="h-3 w-3" />
+                      Open Full Link Graph &amp; Editorial Review
+                    </button>
+                  </div>
+                )}
               </div>
             ),
         },

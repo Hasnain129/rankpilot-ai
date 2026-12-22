@@ -45,6 +45,7 @@ export async function performAuthorizedFetch<T = unknown>(
   const raceWithAbort = <U>(promise: Promise<U>): Promise<U> => {
     if (!effectiveSignal) return promise;
     if (effectiveSignal.aborted) {
+      promise.catch(() => {});
       return Promise.reject(
         effectiveSignal.reason instanceof Error
           ? effectiveSignal.reason
@@ -77,6 +78,11 @@ export async function performAuthorizedFetch<T = unknown>(
   let res: Response;
   let text = '';
   try {
+    if (effectiveSignal?.aborted) {
+      throw effectiveSignal.reason instanceof Error
+        ? effectiveSignal.reason
+        : new DOMException('Request aborted', 'AbortError');
+    }
     res = await raceWithAbort(fetchFn(url, { ...fetchOpts, signal: effectiveSignal }));
     text = await raceWithAbort(res.text());
   } catch (err) {

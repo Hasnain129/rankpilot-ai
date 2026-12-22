@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
+  CalendarPlus,
   CheckCircle2,
   Database,
   Download,
@@ -33,6 +34,8 @@ import {
   WpEntity,
 } from '../types';
 
+import type { CalendarCreationPrefill } from './ContentCalendarView';
+
 interface KeywordResearchViewProps {
   websites: Website[];
   keywordProjects: KeywordProject[];
@@ -43,6 +46,8 @@ interface KeywordResearchViewProps {
   onAssignKeywordToPage: (projectId: string, assignment: KeywordAssignment) => Promise<void>;
   onDeleteProject: (id: string) => Promise<void>;
   onSendToOnPageSeo: (keyword: string, suggestedTitle?: string) => void;
+  onWriteArticleWithKeyword?: (keyword: string, suggestedTitle?: string) => void;
+  onAddToCalendar?: (prefill: CalendarCreationPrefill) => void;
   onAddTrackedKeyword: (input: {
     websiteId: string;
     keyword: string;
@@ -51,6 +56,7 @@ interface KeywordResearchViewProps {
     language: string;
     device: 'desktop' | 'mobile';
   }) => Promise<string>;
+  onOpenInternalLinking?: (params: { websiteId?: string; keyword?: string; url?: string }) => void;
 }
 
 const COUNTRY_OPTIONS = [
@@ -107,6 +113,10 @@ function buildLegacyKeywordItems(project: KeywordProject | null): KeywordMetricI
   for (const r of project.relatedKeywords || []) {
     if (!seen.has(r.keyword.toLowerCase())) {
       seen.add(r.keyword.toLowerCase());
+      const compEst =
+        typeof r.competitionEstimate === 'string' && r.competitionEstimate.trim()
+          ? r.competitionEstimate.trim()
+          : 'Medium';
       rows.push({
         keyword: r.keyword,
         category: 'related',
@@ -117,11 +127,11 @@ function buildLegacyKeywordItems(project: KeywordProject | null): KeywordMetricI
         keywordDifficulty: null,
         cpc: null,
         competition: null,
-        competitionEstimate: r.competitionEstimate.includes('AI') ? r.competitionEstimate : `${r.competitionEstimate} (AI Est.)`,
+        competitionEstimate: compEst.includes('AI') ? compEst : `${compEst} (AI Est.)`,
         opportunityScore: null,
         opportunityTier: 'AI Medium Opportunity',
         funnelStage: 'MOFU',
-        rationale: r.rationale,
+        rationale: r.rationale || '',
         dataSource: 'ai_estimate',
       });
     }
@@ -129,6 +139,7 @@ function buildLegacyKeywordItems(project: KeywordProject | null): KeywordMetricI
   for (const lt of project.longTailKeywords || []) {
     if (!seen.has(lt.keyword.toLowerCase())) {
       seen.add(lt.keyword.toLowerCase());
+      const stage = lt.funnelStage || 'BOFU';
       rows.push({
         keyword: lt.keyword,
         category: 'long_tail',
@@ -142,8 +153,8 @@ function buildLegacyKeywordItems(project: KeywordProject | null): KeywordMetricI
         competitionEstimate: 'Low (AI Est.)',
         opportunityScore: null,
         opportunityTier: 'AI High Opportunity',
-        funnelStage: lt.funnelStage,
-        rationale: `Long-tail ${lt.funnelStage} keyword`,
+        funnelStage: stage,
+        rationale: `Long-tail ${stage} keyword`,
         dataSource: 'ai_estimate',
       });
     }
@@ -161,7 +172,10 @@ export function KeywordResearchView({
   onAssignKeywordToPage,
   onDeleteProject,
   onSendToOnPageSeo,
+  onWriteArticleWithKeyword,
+  onAddToCalendar,
   onAddTrackedKeyword,
+  onOpenInternalLinking,
 }: KeywordResearchViewProps) {
   const { toast } = useToast();
 
@@ -1132,6 +1146,61 @@ export function KeywordResearchView({
                                 >
                                   Optimize
                                 </button>
+                                {onWriteArticleWithKeyword && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onWriteArticleWithKeyword(row.keyword)}
+                                    className="font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                                  >
+                                    Write Article
+                                  </button>
+                                )}
+                                {onOpenInternalLinking && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenInternalLinking({
+                                        websiteId: activeWebsite?.id || currentProject?.websiteId || undefined,
+                                        keyword: row.keyword,
+                                      })
+                                    }
+                                    className="font-medium text-slate-600 hover:text-indigo-600 hover:underline dark:text-slate-300 dark:hover:text-indigo-400"
+                                  >
+                                    Internal Links
+                                  </button>
+                                )}
+                                {onAddToCalendar && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onAddToCalendar({
+                                        websiteId: activeWebsite?.id || currentProject?.websiteId || null,
+                                        title: row.keyword,
+                                        primaryKeyword: row.keyword,
+                                        country: row.country || country,
+                                        language: row.language || language,
+                                        clusterName:
+                                          currentProject?.clusters.find(
+                                            (c) =>
+                                              c.recommendedPrimaryKeyword?.toLowerCase() ===
+                                                row.keyword.toLowerCase() ||
+                                              c.keywords.some(
+                                                (k) => k.toLowerCase() === row.keyword.toLowerCase()
+                                              )
+                                          )?.clusterName || '',
+                                        origin: 'keyword_research',
+                                        sourceNotice:
+                                          currentProject?.dataNotice ||
+                                          row.rationale ||
+                                          'Imported from Keyword Research Discovery.',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                                  >
+                                    <CalendarPlus className="h-3 w-3" />
+                                    Add to Calendar
+                                  </button>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -1247,6 +1316,35 @@ export function KeywordResearchView({
                     <div className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                       {cluster.keywords.join(' · ')}
                     </div>
+                    {onAddToCalendar && (
+                      <div className="flex items-center justify-end pt-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAddToCalendar({
+                              websiteId: activeWebsite?.id || currentProject.websiteId || null,
+                              title: cluster.pillarTopic || cluster.clusterName,
+                              primaryKeyword:
+                                cluster.recommendedPrimaryKeyword ||
+                                cluster.keywords[0] ||
+                                currentProject.seedKeyword,
+                              secondaryKeywords: cluster.keywords.slice(0, 8),
+                              clusterName: cluster.clusterName,
+                              country: currentProject.country || country,
+                              language: currentProject.language || language,
+                              origin: 'keyword_research',
+                              sourceNotice:
+                                currentProject.dataNotice ||
+                                `Topic cluster "${cluster.clusterName}" from Keyword Research.`,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                        >
+                          <CalendarPlus className="h-3 w-3" />
+                          Add to Calendar
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -1278,13 +1376,47 @@ export function KeywordResearchView({
                       </p>
                       <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">{idea.angle}</p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onSendToOnPageSeo(idea.targetKeyword, idea.title)}
-                      className="shrink-0 rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
-                    >
-                      Optimize
-                    </button>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {onAddToCalendar && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAddToCalendar({
+                              websiteId: activeWebsite?.id || currentProject.websiteId || null,
+                              title: idea.title,
+                              primaryKeyword: idea.targetKeyword,
+                              description: idea.angle,
+                              country: currentProject.country || country,
+                              language: currentProject.language || language,
+                              origin: 'keyword_research',
+                              sourceNotice:
+                                currentProject.dataNotice ||
+                                'Content idea imported from Keyword Research.',
+                            })
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300"
+                        >
+                          <CalendarPlus className="h-3 w-3" />
+                          Add to Calendar
+                        </button>
+                      )}
+                      {onWriteArticleWithKeyword && (
+                        <button
+                          type="button"
+                          onClick={() => onWriteArticleWithKeyword(idea.targetKeyword, idea.title)}
+                          className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900/60 dark:bg-indigo-950/50 dark:text-indigo-300"
+                        >
+                          Write Article
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSendToOnPageSeo(idea.targetKeyword, idea.title)}
+                        className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+                      >
+                        Optimize
+                      </button>
+                    </div>
                   </div>
                 ))}
                 {currentProject.suggestedTitles.length > 0 && (
@@ -1669,15 +1801,40 @@ export function KeywordResearchView({
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     {competitorResult.contentGaps.map((gap, i) => (
                       <div key={i} className="rounded-lg border border-slate-200 p-3.5 space-y-1.5 dark:border-slate-800">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">{gap.topic}</span>
-                          <button
-                            type="button"
-                            onClick={() => onSendToOnPageSeo(gap.targetKeyword, gap.suggestedTitle)}
-                            className="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
-                          >
-                            Draft in On-Page SEO
-                          </button>
+                          <div className="flex items-center gap-2">
+                            {onAddToCalendar && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onAddToCalendar({
+                                    websiteId: activeWebsite?.id || null,
+                                    title: gap.suggestedTitle || gap.topic,
+                                    primaryKeyword: gap.targetKeyword,
+                                    description: gap.competitorAngle,
+                                    country,
+                                    language,
+                                    origin: 'keyword_research',
+                                    sourceNotice:
+                                      competitorResult.dataNotice ||
+                                      'Competitor content gap imported from Keyword Research.',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 hover:underline dark:text-emerald-400"
+                              >
+                                <CalendarPlus className="h-3 w-3" />
+                                Add to Calendar
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onSendToOnPageSeo(gap.targetKeyword, gap.suggestedTitle)}
+                              className="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+                            >
+                              Draft in On-Page SEO
+                            </button>
+                          </div>
                         </div>
                         <p className="text-xs text-slate-600 dark:text-slate-300">{gap.competitorAngle}</p>
                         <p className="text-[11px] text-slate-500 font-mono">Suggested: {gap.suggestedTitle}</p>

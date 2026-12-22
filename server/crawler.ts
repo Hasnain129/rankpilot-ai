@@ -1,7 +1,20 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import * as cheerio from 'cheerio';
+import type { CheerioAPI } from 'cheerio/slim';
+import {
+  RESPONSE_LIMITS,
+  loadSafeHtml,
+  readResponseTextWithLimit,
+} from './safeHtml.ts';
+import {
+  type RawCrawledLinkPage,
+  type RawObservedLinkEdge,
+  isNonHtmlAssetUrl,
+  isSameInternalSiteHost,
+  normalizeInternalUrl,
+  sanitizeInternalLinkSingleLine,
+} from '../src/lib/internalLinking.ts';
 
 export type CrawledPageType = 'product' | 'category' | 'blog' | 'landing' | 'other';
 
@@ -163,6 +176,7 @@ export async function safePublicFetchWithTrace(
       if (!location || hop === maxRedirects) {
         return { res, redirectChain: trace.length > 1 ? trace : [] };
       }
+      await res.body?.cancel?.().catch(() => {});
       const nextRaw = new URL(location, currentUrl.toString()).toString();
       currentUrl = await validatePublicHttpUrl(nextRaw);
       trace.push(currentUrl.toString());
@@ -237,7 +251,7 @@ export function classifyUrlPageType(rawUrl: string, schemaTypes: string[] = []):
   return 'other';
 }
 
-function extractSchemaTypes($: cheerio.CheerioAPI): string[] {
+function extractSchemaTypes($: CheerioAPI): string[] {
   const types = new Set<string>();
   $('script[type="application/ld+json"]').each((_, el) => {
     const raw = $(el).html();
@@ -303,13 +317,20 @@ export async function inspectPageRaw(
     redirectChain = traced.redirectChain.slice(0, 10);
     xRobotsTag = (res.headers.get('x-robots-tag') || '').trim().slice(0, 200);
     httpStatus = res.status;
-    html = await res.text();
+    html = await readResponseTextWithLimit(res, {
+      maxBytes: RESPONSE_LIMITS.html,
+      signal: controller.signal,
+      label: 'HTML page',
+    });
     loadTimeMs = Date.now() - startTime;
   } finally {
     clearTimeout(timer);
   }
 
-  const $ = cheerio.load(html);
+  const $ = loadSafeHtml(html, {
+    maxBytes: RESPONSE_LIMITS.html,
+    label: 'HTML page',
+  });
   const title = $('title').first().text().trim().slice(0, 300);
   const metaDescription = ($('meta[name="description"]').attr('content') || '').trim().slice(0, 600);
   const h1 = $('h1').first().text().replace(/\s+/g, ' ').trim().slice(0, 200);
@@ -517,7 +538,11 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
         headers: { 'User-Agent': 'RankPilotBot/1.0' },
       });
       if (res.ok) {
-        const text = await res.text();
+        const text = await readResponseTextWithLimit(res, {
+          maxBytes: RESPONSE_LIMITS.robotsTxt,
+          signal: ctrl.signal,
+          label: 'robots.txt',
+        });
         if (text && !text.trim().startsWith('<')) {
           robotsTxtFound = true;
           const lines = text.split(/\r?\n/);
@@ -574,10 +599,18 @@ export async function inspectRobotsAndSitemap(originUrl: URL): Promise<{
           }
           return;
         }
-        const xml = await res.text();
+        const xml = await readResponseTextWithLimit(res, {
+          maxBytes: RESPONSE_LIMITS.sitemapXml,
+          signal: ctrl.signal,
+          label: 'sitemap XML',
+        });
         if (!xml.includes('<urlset') && !xml.includes('<sitemapindex')) return;
         sitemapFound = true;
-        const $ = cheerio.load(xml, { xmlMode: true });
+        const $ = loadSafeHtml(xml, {
+          maxBytes: RESPONSE_LIMITS.sitemapXml,
+          xmlMode: true,
+          label: 'sitemap XML',
+        });
         const childSitemaps: string[] = [];
         $('sitemap > loc').each((_, el) => {
           const loc = $(el).text().trim();
@@ -949,13 +982,20 @@ export async function inspectLinksAndAnchors(
           headers: { 'User-Agent': 'RankPilotBot/2.0', Accept: 'text/html' },
         });
         if (!res.ok) continue;
-        html = await res.text();
+        html = await readResponseTextWithLimit(res, {
+          maxBytes: RESPONSE_LIMITS.html,
+          signal: ctrl.signal,
+          label: 'HTML page',
+        });
       } finally {
         clearTimeout(timer);
       }
 
       crawledUrls.push(validated.toString());
-      const $ = cheerio.load(html);
+      const $ = loadSafeHtml(html, {
+        maxBytes: RESPONSE_LIMITS.html,
+        label: 'HTML page',
+      });
 
       $('a[href]').each((_, el) => {
         const href = ($(el).attr('href') || '').trim();
@@ -1041,3 +1081,299 @@ export async function inspectLinksAndAnchors(
     brokenOutboundLinks,
   };
 }
+
+export async function extractSiteLinkGraph(params: {
+  rootUrl: string;
+  maxPages?: number;
+  seedUrls?: string[];
+  deadlineMs?: number;
+}): Promise<{
+  crawledPages: RawCrawledLinkPage[];
+  observedEdges: RawObservedLinkEdge[];
+  crawledIsFullSite: boolean;
+  sitemapUrlsCount: number;
+  warnings: string[];
+}> {
+  const maxPages = Math.max(1, Math.min(20, Number(params.maxPages) || 12));
+  const startMs = Date.now();
+  const hardDeadlineMs =
+    startMs + Math.max(1000, Math.min(25000, Number(params.deadlineMs) || 18000));
+  const parsedRoot = await validatePublicHttpUrl(params.rootUrl);
+  const rootStr = parsedRoot.toString();
+  const rootNorm = normalizeInternalUrl(rootStr) || rootStr;
+  const warnings: string[] = [];
+
+  let sitemapUrlsCount = 0;
+  const queue: string[] = [rootNorm];
+
+  if (Array.isArray(params.seedUrls)) {
+    for (const s of params.seedUrls) {
+      const norm = normalizeInternalUrl(s, rootNorm);
+      if (norm && isSameInternalSiteHost(norm, rootNorm) && !queue.includes(norm)) {
+        queue.push(norm);
+      }
+      if (queue.length >= maxPages * 2) break;
+    }
+  }
+
+  try {
+    const robotsAndSitemap = await inspectRobotsAndSitemap(parsedRoot);
+    sitemapUrlsCount = robotsAndSitemap.sitemapUrls.length;
+    for (const smUrl of robotsAndSitemap.sitemapUrls) {
+      const norm = normalizeInternalUrl(smUrl, rootNorm);
+      if (norm && isSameInternalSiteHost(norm, rootNorm) && !queue.includes(norm)) {
+        queue.push(norm);
+      }
+      if (queue.length >= maxPages * 3) break;
+    }
+    if (robotsAndSitemap.incomplete) {
+      warnings.push('Sitemap or robots.txt check was partially incomplete; crawl coverage may be partial.');
+    }
+  } catch {
+    warnings.push('Unable to inspect robots.txt/sitemap; link crawl seeded from root URL and workspace catalog.');
+  }
+
+  const visitedNorm = new Set<string>();
+  const crawledPages: RawCrawledLinkPage[] = [];
+  const rawEdges: RawObservedLinkEdge[] = [];
+  const canonicalByNorm = new Map<string, string>();
+  const targetStatusCache = new Map<
+    string,
+    { httpStatus: number; redirectChain: string[]; redirectCount: number }
+  >();
+
+  while (queue.length > 0 && crawledPages.length < maxPages && Date.now() < hardDeadlineMs) {
+    const batch: string[] = [];
+    while (batch.length < 4 && queue.length > 0 && crawledPages.length + batch.length < maxPages) {
+      const next = queue.shift()!;
+      const norm = normalizeInternalUrl(next, rootNorm);
+      if (!norm || visitedNorm.has(norm) || isNonHtmlAssetUrl(norm)) continue;
+      visitedNorm.add(norm);
+      batch.push(next);
+    }
+    if (batch.length === 0) break;
+
+    const results = await Promise.allSettled(
+      batch.map(async (targetUrl): Promise<{ page: RawCrawledLinkPage; edges: RawObservedLinkEdge[] } | null> => {
+        const validated = await validatePublicHttpUrl(targetUrl);
+        const norm = normalizeInternalUrl(validated.toString(), rootNorm) || validated.toString();
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 6500);
+        try {
+          const traced = await safePublicFetchWithTrace(
+            validated,
+            {
+              method: 'GET',
+              signal: ctrl.signal,
+              headers: {
+                'User-Agent': 'RankPilotBot/2.0 (Internal-Linking)',
+                Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+              },
+            },
+            4
+          );
+          const { res, redirectChain } = traced;
+          const redirectCount = redirectChain.length > 1 ? redirectChain.length - 1 : 0;
+          const finalUrl = redirectChain.length > 0 ? redirectChain[redirectChain.length - 1] : validated.toString();
+
+          targetStatusCache.set(norm, {
+            httpStatus: res.status,
+            redirectChain: redirectChain.slice(0, 10),
+            redirectCount,
+          });
+
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (
+            res.status >= 400 ||
+            (contentType && !contentType.includes('html') && !contentType.includes('xml'))
+          ) {
+            return {
+              page: {
+                url: validated.toString(),
+                canonicalUrl: null,
+                title: validated.toString(),
+                httpStatus: res.status,
+                redirectChain: redirectChain.slice(0, 10),
+                redirectCount,
+                wordCount: 0,
+                entityType: classifyUrlPageType(validated.toString()),
+                crawlObserved: true,
+              },
+              edges: [],
+            };
+          }
+
+          const html = await readResponseTextWithLimit(res, {
+            maxBytes: RESPONSE_LIMITS.html,
+            signal: ctrl.signal,
+            label: 'HTML page',
+          });
+          const $ = loadSafeHtml(html, {
+            maxBytes: RESPONSE_LIMITS.html,
+            label: 'HTML page',
+          });
+          const title =
+            sanitizeInternalLinkSingleLine($('title').first().text(), 240) || validated.toString();
+          const canonicalRaw = $('link[rel="canonical"]').first().attr('href')?.trim() || null;
+          const normCanon = canonicalRaw ? normalizeInternalUrl(canonicalRaw, finalUrl) || canonicalRaw : null;
+          if (normCanon) {
+            canonicalByNorm.set(norm, normCanon);
+          }
+
+          const bodyClone = $('body').clone();
+          bodyClone.find('script, style, noscript, svg').remove();
+          const textExcerpt = bodyClone.text().replace(/\s+/g, ' ').trim();
+          const wordCount = textExcerpt ? textExcerpt.split(/\s+/).filter(Boolean).length : 0;
+
+          const pageEdges: RawObservedLinkEdge[] = [];
+          $('a[href]').each((_, el) => {
+            const rawHref = ($(el).attr('href') || '').trim();
+            const destNorm = normalizeInternalUrl(rawHref, finalUrl);
+            if (!destNorm || !isSameInternalSiteHost(destNorm, rootNorm) || isNonHtmlAssetUrl(destNorm)) {
+              return;
+            }
+            const rel = ($(el).attr('rel') || '').toLowerCase().trim();
+            const rawText = $(el).text().replace(/\s+/g, ' ').trim();
+            const imgAlt = $(el).find('img').attr('alt')?.trim() || '';
+            const isImageLink = $(el).find('img').length > 0 && !rawText;
+            const anchorText =
+              sanitizeInternalLinkSingleLine(rawText || imgAlt || (isImageLink ? '[Image Link]' : ''), 140) ||
+              '[unlabeled link]';
+
+            let positionContext: RawObservedLinkEdge['positionContext'] = 'body';
+            if ($(el).closest('nav').length > 0) positionContext = 'nav';
+            else if ($(el).closest('header').length > 0) positionContext = 'header';
+            else if ($(el).closest('footer').length > 0) positionContext = 'footer';
+            else if ($(el).closest('aside').length > 0) positionContext = 'sidebar';
+
+            pageEdges.push({
+              sourceUrl: norm,
+              destinationUrl: destNorm,
+              rawHref: rawHref.slice(0, 400),
+              anchorText,
+              positionContext,
+              rel: rel.slice(0, 80),
+              isImageLink,
+              observedVia: 'live_crawl',
+            });
+
+            if (!visitedNorm.has(destNorm) && !queue.includes(destNorm) && queue.length < 120) {
+              queue.push(destNorm);
+            }
+          });
+
+          return {
+            page: {
+              url: norm,
+              canonicalUrl: normCanon,
+              title,
+              httpStatus: res.status,
+              redirectChain: redirectChain.slice(0, 10),
+              redirectCount,
+              wordCount,
+              entityType: classifyUrlPageType(validated.toString()),
+              bodyExcerpt: textExcerpt.slice(0, 2400),
+              crawlObserved: true,
+            },
+            edges: pageEdges.slice(0, 250),
+          };
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value) {
+        crawledPages.push(r.value.page);
+        rawEdges.push(...r.value.edges);
+      }
+    }
+  }
+
+  // Probe up to 12 unvisited internal link targets for broken/redirecting HTTP status
+  const unvisitedTargets = new Map<string, string>();
+  for (const edge of rawEdges) {
+    if (!targetStatusCache.has(edge.destinationUrl) && !unvisitedTargets.has(edge.destinationUrl)) {
+      unvisitedTargets.set(edge.destinationUrl, edge.destinationUrl);
+    }
+  }
+  const probeTargets = Array.from(unvisitedTargets.entries()).slice(0, 12);
+  if (probeTargets.length > 0 && Date.now() < hardDeadlineMs) {
+    await Promise.allSettled(
+      probeTargets.map(async ([norm, url]) => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 3800);
+        try {
+          const validated = await validatePublicHttpUrl(url);
+          let traced = await safePublicFetchWithTrace(
+            validated,
+            {
+              method: 'HEAD',
+              signal: ctrl.signal,
+              headers: { 'User-Agent': 'RankPilotBot/2.0 (Link-Status)' },
+            },
+            4
+          );
+          if (traced.res.status === 405 || traced.res.status === 403) {
+            traced = await safePublicFetchWithTrace(
+              validated,
+              {
+                method: 'GET',
+                signal: ctrl.signal,
+                headers: { 'User-Agent': 'RankPilotBot/2.0 (Link-Status)' },
+              },
+              4
+            );
+          }
+          const rCount = traced.redirectChain.length > 1 ? traced.redirectChain.length - 1 : 0;
+          targetStatusCache.set(norm, {
+            httpStatus: traced.res.status,
+            redirectChain: traced.redirectChain.slice(0, 10),
+            redirectCount: rCount,
+          });
+        } catch {
+          targetStatusCache.set(norm, {
+            httpStatus: 0,
+            redirectChain: [],
+            redirectCount: 0,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      })
+    );
+  }
+
+  for (const edge of rawEdges) {
+    const info = targetStatusCache.get(edge.destinationUrl);
+    if (info) {
+      edge.targetHttpStatus = info.httpStatus;
+      edge.redirectHops = info.redirectCount;
+      edge.redirectTargetUrl =
+        info.redirectCount > 0 && info.redirectChain.length > 0
+          ? info.redirectChain[info.redirectChain.length - 1]
+          : null;
+    }
+    const knownCanon = canonicalByNorm.get(edge.destinationUrl);
+    if (knownCanon) {
+      edge.canonicalDestinationUrl = knownCanon;
+    }
+  }
+
+  if (Date.now() >= hardDeadlineMs && queue.length > 0) {
+    warnings.push('Bounded link graph scan time budget reached; coverage is partial.');
+  }
+
+  const crawledIsFullSite =
+    queue.length === 0 && crawledPages.length > 0 && warnings.length === 0 && crawledPages.length < maxPages;
+
+  return {
+    crawledPages,
+    observedEdges: rawEdges,
+    crawledIsFullSite,
+    sitemapUrlsCount,
+    warnings,
+  };
+}
+

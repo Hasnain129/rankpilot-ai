@@ -13,6 +13,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { useAuth } from '../context/AuthContext';
+import { apiFetch } from '../lib/apiClient';
 import { OperationType, db, handleFirestoreError } from '../lib/firebase';
 import { DEFAULT_FIELD_APPROVALS } from '../lib/onpageSeo';
 import {
@@ -245,6 +246,26 @@ export function useWorkspaceData() {
   const deleteWebsite = useCallback(
     async (website: Website) => {
       ensureWriteAllowed();
+      let storageMode: string | undefined;
+      try {
+        const res = await fetch('/api/health');
+        if (res.ok) {
+          const health = (await res.json()) as {
+            capabilities?: { wpCredentialStorageMode?: string };
+          };
+          storageMode = health?.capabilities?.wpCredentialStorageMode;
+        }
+      } catch {
+        // Fall back to legacy behavior when health probe is unavailable in offline/local mode
+      }
+
+      if (storageMode === 'authoritative') {
+        await apiFetch(`/api/websites/${encodeURIComponent(website.id)}`, {
+          method: 'DELETE',
+        });
+        return;
+      }
+
       try {
         const batch = writeBatch(db);
         batch.delete(doc(db, 'websites', website.id));

@@ -234,6 +234,7 @@ function createWpTestHarness(options: {
   }
   state.wpConnections.set('site-1', {
     ownerId: 'owner-1',
+    websiteId: 'site-1',
     siteUrl: 'https://wirelessbags.blinkswag.com',
     encryptedSecrets: 'mock-encrypted',
     seoPlugin: 'rank_math',

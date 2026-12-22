@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Globe,
   Layers,
+  Link2,
   Loader2,
   Search,
   Wand2,
@@ -24,6 +25,7 @@ interface SeoAnalyzerViewProps {
   onSaveAudit: (websiteId: string, audit: Omit<SeoAudit, 'id' | 'ownerId' | 'websiteId' | 'createdAt'>) => Promise<void>;
   onAddWebsitePrompt: () => void;
   onSendPageToOptimizer: (page: CrawledPageSummary, websiteId: string) => void;
+  onOpenInternalLinking?: (page: CrawledPageSummary, websiteId: string) => void;
 }
 
 export function SeoAnalyzerView({
@@ -35,6 +37,7 @@ export function SeoAnalyzerView({
   onSaveAudit,
   onAddWebsitePrompt,
   onSendPageToOptimizer,
+  onOpenInternalLinking,
 }: SeoAnalyzerViewProps) {
   const { toast } = useToast();
   const defaultSiteId = selectedWebsiteId !== 'all' ? selectedWebsiteId : websites[0]?.id || '';
@@ -444,14 +447,26 @@ export function SeoAnalyzerView({
                             {pg.score}/100
                           </td>
                           <td className="px-4 py-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => onSendPageToOptimizer(pg, displayedCrawl.websiteId)}
-                              className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400 whitespace-nowrap"
-                            >
-                              <Wand2 className="h-3.5 w-3.5" />
-                              <span>Optimize</span>
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => onSendPageToOptimizer(pg, displayedCrawl.websiteId)}
+                                className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:underline dark:text-indigo-400 whitespace-nowrap"
+                              >
+                                <Wand2 className="h-3.5 w-3.5" />
+                                <span>Optimize</span>
+                              </button>
+                              {onOpenInternalLinking && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenInternalLinking(pg, displayedCrawl.websiteId)}
+                                  className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600 hover:underline dark:text-slate-300 dark:hover:text-indigo-400 whitespace-nowrap"
+                                >
+                                  <Link2 className="h-3.5 w-3.5" />
+                                  <span>Links</span>
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       ))}

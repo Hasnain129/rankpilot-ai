@@ -534,6 +534,643 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "websiteId", "propertyId", "dateRangeStart", "dateRangeEnd", "totalUsers", "newUsers", "returningUsers", "sessions", "organicSessions", "directSessions", "referralSessions", "campaignSessions", "conversions", "conversionRate", "purchaseRevenue", "hasVerifiedRevenue", "trafficSources", "topLandingPages", "campaignPerformance", "dailySeries", "createdAt"]
+    },
+    "SeoArticle": {
+      "title": "SeoArticle",
+      "description": "AI-planned, outlined, edited, and SEO-analyzed long-form article scoped by authenticated owner and optional website",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "primaryKeyword": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "secondaryKeywords": { "type": "array" },
+        "configuration": { "type": "object" },
+        "brief": { "type": "object" },
+        "outline": { "type": "object" },
+        "content": { "type": "string", "maxLength": 200000 },
+        "seoMetadata": { "type": "object" },
+        "seoAnalysis": { "type": "object" },
+        "wordCount": { "type": "integer" },
+        "status": { "type": "string", "enum": ["draft", "brief_ready", "outline_approved", "generating", "completed"] },
+        "generationProgress": { "type": "object" },
+        "revision": { "type": "integer" },
+        "idempotencyKey": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "sourceCalendarItemId": { "type": ["string", "null"], "maxLength": 128 },
+        "editorialStatus": { "type": "string", "enum": ["Draft", "In Progress", "Ready for Review", "Changes Requested", "Approved", "Scheduled", "Published", "Archived"] },
+        "editorialReview": { "type": "object" },
+        "publishingPlan": { "type": "object" },
+        "lastContentHash": { "type": "string", "maxLength": 64 },
+        "latestRevisionNumber": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "title", "primaryKeyword", "secondaryKeywords",
+        "configuration", "brief", "outline", "content", "seoMetadata",
+        "seoAnalysis", "wordCount", "status", "generationProgress", "revision",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "ArticleRevision": {
+      "title": "ArticleRevision",
+      "description": "Immutable content and SEO metadata revision snapshot for an owned SeoArticle",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "articleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": ["string", "null"], "maxLength": 128 },
+        "revisionNumber": { "type": "integer" },
+        "articleRevision": { "type": "integer" },
+        "changeType": { "type": "string", "enum": ["initial", "checkpoint", "significant_edit", "workflow_transition", "restore", "pre_restore_backup"] },
+        "changeSummary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "contentHash": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "editorialStatus": { "type": "string", "enum": ["Draft", "In Progress", "Ready for Review", "Changes Requested", "Approved", "Scheduled", "Published", "Archived"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "primaryKeyword": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "secondaryKeywords": { "type": "array" },
+        "content": { "type": "string", "maxLength": 200000 },
+        "seoMetadata": { "type": "object" },
+        "wordCount": { "type": "integer" },
+        "seoScore": { "type": "integer" },
+        "restoredFromRevisionId": { "type": ["string", "null"], "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "articleId", "websiteId", "revisionNumber", "articleRevision",
+        "changeType", "changeSummary", "contentHash", "actorUid", "actorEmail",
+        "editorialStatus", "title", "primaryKeyword", "secondaryKeywords",
+        "content", "seoMetadata", "wordCount", "seoScore", "restoredFromRevisionId", "createdAt"
+      ]
+    },
+    "EditorialComment": {
+      "title": "EditorialComment",
+      "description": "Immutable editorial review comment and workflow decision log scoped to an owned SeoArticle",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "articleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "authorEmail": { "type": "string", "maxLength": 254 },
+        "kind": { "type": "string", "enum": ["comment", "submit_review", "request_changes", "approve", "reject", "schedule", "publish_manual", "archive", "restore", "approval_invalidated"] },
+        "body": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "resultingStatus": { "type": "string", "enum": ["Draft", "In Progress", "Ready for Review", "Changes Requested", "Approved", "Scheduled", "Published", "Archived"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "articleId", "authorUid", "authorEmail", "kind", "body", "resultingStatus", "createdAt"
+      ]
+    },
+    "ContentCalendarItem": {
+      "title": "ContentCalendarItem",
+      "description": "Scheduled SEO editorial plan item with priority, dates, AI origin, and optional linked SeoArticle tracking",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": ["string", "null"], "maxLength": 128 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "description": { "type": "string", "maxLength": 2500 },
+        "primaryKeyword": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "secondaryKeywords": { "type": "array" },
+        "contentType": { "type": "string", "enum": ["blog_post", "how_to_guide", "listicle", "product_comparison", "buying_guide", "pillar_page", "landing_page", "case_study"] },
+        "targetWordCount": { "type": "integer" },
+        "language": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 16 },
+        "searchIntent": { "type": "string", "enum": ["informational", "commercial", "transactional", "navigational"] },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Urgent"] },
+        "status": { "type": "string", "enum": ["Planned", "In Progress", "Draft Ready", "In Review", "Approved", "Scheduled", "Published"] },
+        "plannedDate": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "deadlineDate": { "type": ["string", "null"] },
+        "editorialNotes": { "type": "string", "maxLength": 4000 },
+        "clusterName": { "type": "string", "maxLength": 180 },
+        "origin": { "type": "string", "enum": ["manual", "ai_plan", "keyword_research", "article_writer"] },
+        "sourceNotice": { "type": "string", "maxLength": 500 },
+        "linkedArticleId": { "type": ["string", "null"], "maxLength": 128 },
+        "linkedArticleTitle": { "type": "string", "maxLength": 300 },
+        "linkedArticleStatus": { "type": ["string", "null"] },
+        "linkedArticleSeoScore": { "type": ["integer", "null"] },
+        "linkedArticleWordCount": { "type": ["integer", "null"] },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "title", "description", "primaryKeyword", "secondaryKeywords",
+        "contentType", "targetWordCount", "language", "country", "searchIntent",
+        "priority", "status", "plannedDate", "deadlineDate", "editorialNotes",
+        "clusterName", "origin", "sourceNotice", "linkedArticleId", "linkedArticleTitle",
+        "linkedArticleStatus", "linkedArticleSeoScore", "linkedArticleWordCount",
+        "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "CopilotConversation": {
+      "title": "CopilotConversation",
+      "description": "AI SEO Copilot conversation thread scoped by ownerId and optional websiteId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": ["string", "null"], "maxLength": 128 },
+        "websiteName": { "type": "string", "maxLength": 120 },
+        "websiteDomain": { "type": "string", "maxLength": 253 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "messageCount": { "type": "integer" },
+        "lastMessagePreview": { "type": "string", "maxLength": 300 },
+        "activePlanPeriod": { "type": "string", "enum": ["7d", "30d", "90d", "custom"] },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "title",
+        "messageCount", "lastMessagePreview", "activePlanPeriod", "revision",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "CopilotMessage": {
+      "title": "CopilotMessage",
+      "description": "AI SEO Copilot prompt or grounded advisory response scoped by ownerId and conversationId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": ["string", "null"], "maxLength": 128 },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 30000 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "evidence": { "type": "array" },
+        "actionPlan": { "type": "array" },
+        "suggestedFollowUps": { "type": "array" },
+        "moduleActions": { "type": "array" },
+        "dataLimitations": { "type": "array" },
+        "modelUsed": { "type": "string", "maxLength": 120 },
+        "verificationNotice": { "type": "string", "maxLength": 600 },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "conversationId", "websiteId", "role", "content", "idempotencyKey",
+        "evidence", "actionPlan", "suggestedFollowUps", "moduleActions",
+        "dataLimitations", "modelUsed", "verificationNotice", "revision",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "GscPropertyMapping": {
+      "title": "GscPropertyMapping",
+      "description": "Explicit binding between an owned website and a verified Google Search Console property",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "propertyType": { "type": "string", "enum": ["domain", "url_prefix"] },
+        "permissionLevel": { "type": "string", "maxLength": 64 },
+        "defaultSearchType": { "type": "string", "enum": ["web", "image", "video", "news"] },
+        "syncStatus": { "type": "string", "enum": ["idle", "synced", "partial", "error", "stale"] },
+        "lastSyncedAt": { "type": "string", "maxLength": 64 },
+        "lastSyncStartDate": { "type": "string", "maxLength": 32 },
+        "lastSyncEndDate": { "type": "string", "maxLength": 32 },
+        "lastError": { "type": "string", "maxLength": 500 },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "propertyUrl", "propertyType", "permissionLevel",
+        "defaultSearchType", "syncStatus", "lastSyncedAt", "lastSyncStartDate",
+        "lastSyncEndDate", "lastError", "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "GscHistoricalSnapshot": {
+      "title": "GscHistoricalSnapshot",
+      "description": "Historical Google Search Console telemetry snapshot with weighted metrics, period/YoY comparisons, query/page movers, and cannibalization evidence",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "propertyUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "searchType": { "type": "string", "enum": ["web", "image", "video", "news"] },
+        "datePreset": { "type": "string", "enum": ["7d", "28d", "90d", "custom"] },
+        "dateRangeStart": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "dateRangeEnd": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "prevRangeStart": { "type": "string", "maxLength": 32 },
+        "prevRangeEnd": { "type": "string", "maxLength": 32 },
+        "yoyRangeStart": { "type": "string", "maxLength": 32 },
+        "yoyRangeEnd": { "type": "string", "maxLength": 32 },
+        "filters": { "type": "object" },
+        "totalClicks": { "type": "integer" },
+        "totalImpressions": { "type": "integer" },
+        "weightedCtr": { "type": "number" },
+        "weightedAvgPosition": { "type": "number" },
+        "prevClicks": { "type": ["integer", "null"] },
+        "prevImpressions": { "type": ["integer", "null"] },
+        "prevWeightedCtr": { "type": ["number", "null"] },
+        "prevWeightedAvgPosition": { "type": ["number", "null"] },
+        "yoyClicks": { "type": ["integer", "null"] },
+        "yoyImpressions": { "type": ["integer", "null"] },
+        "yoyWeightedCtr": { "type": ["number", "null"] },
+        "yoyWeightedAvgPosition": { "type": ["number", "null"] },
+        "dailySeries": { "type": "array" },
+        "topQueries": { "type": "array" },
+        "topPages": { "type": "array" },
+        "topCountries": { "type": "array" },
+        "topDevices": { "type": "array" },
+        "queryPagePairs": { "type": "array" },
+        "positionBuckets": { "type": "object" },
+        "dataFreshness": { "type": "string", "enum": ["fresh", "delayed_normal", "stale", "partial"] },
+        "reportingDelayNote": { "type": "string", "maxLength": 400 },
+        "partialWarnings": { "type": "array" },
+        "syncedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "propertyUrl", "searchType", "datePreset",
+        "dateRangeStart", "dateRangeEnd", "totalClicks", "totalImpressions",
+        "weightedCtr", "weightedAvgPosition", "dailySeries", "topQueries",
+        "topPages", "topCountries", "topDevices", "queryPagePairs",
+        "positionBuckets", "dataFreshness", "reportingDelayNote", "partialWarnings",
+        "syncedAt", "createdAt"
+      ]
+    },
+    "GscPerformanceAlert": {
+      "title": "GscPerformanceAlert",
+      "description": "Deduplicated persisted Search Console and ranking performance alerts scoped by ownerId and websiteId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "snapshotId": { "type": "string", "maxLength": 128 },
+        "alertType": { "type": "string", "enum": ["traffic_decline", "position_decline", "ctr_decline", "page_deterioration", "growing_opportunity", "stale_data", "integration_error"] },
+        "severity": { "type": "string", "enum": ["Critical", "High", "Medium", "Low", "Info"] },
+        "status": { "type": "string", "enum": ["unread", "read", "acknowledged", "dismissed", "resolved"] },
+        "dedupKey": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 240 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 1000 },
+        "targetQuery": { "type": "string", "maxLength": 250 },
+        "targetPage": { "type": "string", "maxLength": 500 },
+        "comparisonPeriod": { "type": "string", "maxLength": 120 },
+        "evidence": { "type": "object" },
+        "recommendedAction": { "type": "string", "maxLength": 500 },
+        "targetModule": { "type": "string", "enum": ["search-console", "rank-tracker", "on-page-seo", "website-audit", "article-writer", "content-calendar", "content-gap"] },
+        "detectedAt": { "type": "string", "maxLength": 64 },
+        "resolvedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "revision": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "snapshotId", "alertType", "severity", "status",
+        "dedupKey", "title", "summary", "targetQuery", "targetPage",
+        "comparisonPeriod", "evidence", "recommendedAction", "targetModule",
+        "detectedAt", "resolvedAt", "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "ContentRefreshTask": {
+      "title": "ContentRefreshTask",
+      "description": "Content refresh decay analysis, immutable original snapshot, AI draft proposals, explicit human approval gate, and post-refresh tracking",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "targetUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "candidateKey": { "type": "string", "minLength": 4, "maxLength": 640 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "primaryKeyword": { "type": "string", "maxLength": 200 },
+        "secondaryKeywords": { "type": "array", "maxItems": 15 },
+        "status": { "type": "string", "enum": ["identified", "planned", "in_progress", "ready_for_review", "approved", "completed", "dismissed"] },
+        "signals": { "type": "array", "maxItems": 15 },
+        "priority": { "type": "object" },
+        "dataQuality": { "type": "string", "enum": ["complete", "partial", "gsc_missing", "no_baseline", "no_dates"] },
+        "limitations": { "type": "array", "maxItems": 15 },
+        "originalSnapshot": { "type": "object" },
+        "proposedRefresh": { "type": ["object", "null"] },
+        "sectionSuggestions": { "type": "array", "maxItems": 30 },
+        "beforeSeoScore": { "type": "number", "minimum": 0, "maximum": 100 },
+        "afterSeoScore": { "type": "number", "minimum": 0, "maximum": 100 },
+        "humanApproved": { "type": "boolean" },
+        "approvedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "approvedByEmail": { "type": ["string", "null"], "maxLength": 254 },
+        "approvedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "approvedContentHash": { "type": ["string", "null"], "maxLength": 128 },
+        "completedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "linkedCalendarItemId": { "type": ["string", "null"], "maxLength": 128 },
+        "linkedArticleId": { "type": ["string", "null"], "maxLength": 128 },
+        "postRefreshMetrics": { "type": ["object", "null"] },
+        "auditTrail": { "type": "array", "maxItems": 100 },
+        "latestRevisionNumber": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "targetUrl",
+        "candidateKey", "idempotencyKey", "title", "primaryKeyword", "secondaryKeywords",
+        "status", "signals", "priority", "dataQuality", "limitations", "originalSnapshot",
+        "proposedRefresh", "sectionSuggestions", "beforeSeoScore", "afterSeoScore",
+        "humanApproved", "approvedByUid", "approvedByEmail", "approvedAt",
+        "approvedContentHash", "completedAt", "linkedCalendarItemId", "linkedArticleId",
+        "postRefreshMetrics", "auditTrail", "latestRevisionNumber", "revision",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "ContentRefreshRevision": {
+      "title": "ContentRefreshRevision",
+      "description": "Immutable content refresh draft revision snapshots scoped by ownerId and taskId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "taskId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "revisionNumber": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "taskRevision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "changeType": { "type": "string", "enum": ["initial", "ai_analysis", "manual_edit", "section_apply", "approved", "completed", "pre_restore_backup", "restore"] },
+        "changeSummary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "contentHash": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "enum": ["identified", "planned", "in_progress", "ready_for_review", "approved", "completed", "dismissed"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "seoTitle": { "type": "string", "maxLength": 160 },
+        "metaDescription": { "type": "string", "maxLength": 320 },
+        "slug": { "type": "string", "maxLength": 120 },
+        "contentMarkdown": { "type": "string", "maxLength": 180000 },
+        "wordCount": { "type": "integer", "minimum": 0, "maximum": 50000 },
+        "seoScore": { "type": "number", "minimum": 0, "maximum": 100 },
+        "restoredFromRevisionId": { "type": ["string", "null"], "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "taskId", "websiteId", "revisionNumber", "taskRevision",
+        "changeType", "changeSummary", "contentHash", "actorUid", "actorEmail",
+        "status", "title", "seoTitle", "metaDescription", "slug",
+        "contentMarkdown", "wordCount", "seoScore", "restoredFromRevisionId", "createdAt"
+      ]
+    },
+    "InternalLinkGraphSnapshot": {
+      "title": "InternalLinkGraphSnapshot",
+      "description": "Website internal link graph, crawl coverage, orphan/broken/redirect issues, and bounded topical summary scoped by ownerId and websiteId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "rootUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "coverageStatus": { "type": "string", "enum": ["complete", "partial", "catalog_only", "not_crawled"] },
+        "crawlAttempted": { "type": "boolean" },
+        "crawlPagesScanned": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "crawlPageLimit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "dataFreshness": { "type": "string", "enum": ["fresh", "recent", "stale", "unknown"] },
+        "analyzedAt": { "type": "string", "maxLength": 64 },
+        "limitations": { "type": "array", "maxItems": 20 },
+        "summary": { "type": "object" },
+        "nodes": { "type": "array", "maxItems": 150 },
+        "edges": { "type": "array", "maxItems": 400 },
+        "issues": { "type": "array", "maxItems": 200 },
+        "topicalSummary": { "type": "array", "maxItems": 25 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "rootUrl", "idempotencyKey",
+        "coverageStatus", "crawlAttempted", "crawlPagesScanned", "crawlPageLimit",
+        "dataFreshness", "analyzedAt", "limitations", "summary", "nodes", "edges",
+        "issues", "topicalSummary", "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "InternalLinkRecommendation": {
+      "title": "InternalLinkRecommendation",
+      "description": "Contextual internal link suggestion, editable anchor/content preview, explicit human approval gate, preparation status, and audit trail",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "graphId": { "type": ["string", "null"], "maxLength": 128 },
+        "pairKey": { "type": "string", "minLength": 4, "maxLength": 640 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "sourceUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "sourceTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "sourceArticleId": { "type": ["string", "null"], "maxLength": 128 },
+        "sourceWpEntityId": { "type": ["string", "null"], "maxLength": 128 },
+        "sourceWpRemoteId": { "type": ["integer", "null"] },
+        "sourceWpEntityType": { "type": ["string", "null"] },
+        "destinationUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "destinationTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "destinationVerifiedInCatalog": { "type": "boolean" },
+        "anchorText": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "originalAnchorText": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "suggestedPlacement": { "type": "string", "maxLength": 400 },
+        "contextSnippet": { "type": "string", "maxLength": 1200 },
+        "topicalRelevanceReason": { "type": "string", "maxLength": 1000 },
+        "priorityTier": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+        "opportunityScore": { "type": "number", "minimum": 0, "maximum": 100 },
+        "opportunityBreakdown": { "type": "object" },
+        "evidence": { "type": "array", "maxItems": 15 },
+        "limitations": { "type": "array", "maxItems": 15 },
+        "status": { "type": "string", "enum": ["identified", "suggested", "in_review", "approved", "rejected", "prepared", "dismissed"] },
+        "originalContentSnapshot": { "type": "string", "maxLength": 180000 },
+        "proposedContentMarkdown": { "type": "string", "maxLength": 180000 },
+        "proposedContentHtml": { "type": "string", "maxLength": 250000 },
+        "humanApproved": { "type": "boolean" },
+        "approvedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "approvedByEmail": { "type": ["string", "null"], "maxLength": 254 },
+        "approvedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "approvedContentHash": { "type": ["string", "null"], "maxLength": 128 },
+        "preparedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "isAppliedOnLiveSite": { "type": "boolean" },
+        "liveVerificationNote": { "type": "string", "maxLength": 400 },
+        "modelUsed": { "type": "string", "maxLength": 120 },
+        "auditTrail": { "type": "array", "maxItems": 100 },
+        "latestRevisionNumber": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "graphId", "pairKey",
+        "idempotencyKey", "sourceUrl", "sourceTitle", "sourceArticleId",
+        "sourceWpEntityId", "sourceWpRemoteId", "sourceWpEntityType",
+        "destinationUrl", "destinationTitle", "destinationVerifiedInCatalog",
+        "anchorText", "originalAnchorText", "suggestedPlacement", "contextSnippet",
+        "topicalRelevanceReason", "priorityTier", "opportunityScore",
+        "opportunityBreakdown", "evidence", "limitations", "status",
+        "originalContentSnapshot", "proposedContentMarkdown", "proposedContentHtml",
+        "humanApproved", "approvedByUid", "approvedByEmail", "approvedAt",
+        "approvedContentHash", "preparedAt", "isAppliedOnLiveSite",
+        "liveVerificationNote", "modelUsed", "auditTrail", "latestRevisionNumber",
+        "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "InternalLinkRevision": {
+      "title": "InternalLinkRevision",
+      "description": "Immutable internal link edit and approval revision snapshots scoped by ownerId and recommendationId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recommendationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "revisionNumber": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "recommendationRevision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "changeType": { "type": "string", "enum": ["initial", "ai_suggestion", "manual_edit", "anchor_edit", "accepted", "rejected", "approved", "prepared", "pre_restore_backup", "restore"] },
+        "changeSummary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "contentHash": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "enum": ["identified", "suggested", "in_review", "approved", "rejected", "prepared", "dismissed"] },
+        "sourceUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "destinationUrl": { "type": "string", "minLength": 4, "maxLength": 500 },
+        "anchorText": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "proposedContentMarkdown": { "type": "string", "maxLength": 180000 },
+        "restoredFromRevisionId": { "type": ["string", "null"], "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "recommendationId", "websiteId", "revisionNumber", "recommendationRevision",
+        "changeType", "changeSummary", "contentHash", "actorUid", "actorEmail",
+        "status", "sourceUrl", "destinationUrl", "anchorText", "proposedContentMarkdown",
+        "restoredFromRevisionId", "createdAt"
+      ]
+    },
+    "ContentGapAnalysis": {
+      "title": "ContentGapAnalysis",
+      "description": "Evidence-based content gap and topical coverage analysis snapshot scoped by ownerId and websiteId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "coverageStatus": { "type": "string", "enum": ["complete", "partial", "catalog_only", "not_crawled"] },
+        "crawlPagesScanned": { "type": "integer", "minimum": 0, "maximum": 100000 },
+        "dataFreshness": { "type": "string", "enum": ["fresh", "recent", "stale", "unknown"] },
+        "analyzedAt": { "type": "string", "minLength": 8, "maxLength": 64 },
+        "limitations": { "type": "array" },
+        "coverageScore": { "type": "object" },
+        "summary": { "type": "object" },
+        "existingPages": { "type": "array" },
+        "gaps": { "type": "array" },
+        "competitorEvidence": { "type": "array" },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "idempotencyKey",
+        "coverageStatus", "crawlPagesScanned", "dataFreshness", "analyzedAt",
+        "limitations", "coverageScore", "summary", "existingPages", "gaps",
+        "competitorEvidence", "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "TopicCluster": {
+      "title": "TopicCluster",
+      "description": "Editable pillar-and-supporting-page topic cluster with human approval gate scoped by ownerId and websiteId",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "analysisId": { "type": ["string", "null"], "maxLength": 128 },
+        "clusterKey": { "type": "string", "minLength": 4, "maxLength": 240 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "pillarTopic": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "primaryKeyword": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "secondaryKeywords": { "type": "array" },
+        "searchIntent": { "type": "string", "enum": ["informational", "commercial", "transactional", "navigational"] },
+        "coverageState": { "type": "string", "enum": ["covered", "partially_covered", "missing", "unknown"] },
+        "coverageRatio": { "type": "number", "minimum": 0, "maximum": 100 },
+        "pillarPageUrl": { "type": ["string", "null"], "maxLength": 500 },
+        "pillarPageTitle": { "type": "string", "maxLength": 300 },
+        "pillarPageStatus": { "type": "string", "enum": ["verified_existing", "planned_calendar", "draft_article", "missing", "unknown"] },
+        "supportingPages": { "type": "array" },
+        "subtopics": { "type": "array" },
+        "missingTopics": { "type": "array" },
+        "internalLinkStatus": { "type": "object" },
+        "duplicateWarnings": { "type": "array" },
+        "evidenceSources": { "type": "array" },
+        "origin": { "type": "string", "enum": ["deterministic", "ai_approved", "manual", "merged", "split"] },
+        "humanApproved": { "type": "boolean" },
+        "approvedByUid": { "type": ["string", "null"], "maxLength": 128 },
+        "approvedByEmail": { "type": ["string", "null"], "maxLength": 254 },
+        "approvedAt": { "type": ["string", "null"], "maxLength": 64 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "analysisId",
+        "clusterKey", "idempotencyKey", "name", "pillarTopic", "primaryKeyword",
+        "secondaryKeywords", "searchIntent", "coverageState", "coverageRatio",
+        "pillarPageUrl", "pillarPageTitle", "pillarPageStatus", "supportingPages",
+        "subtopics", "missingTopics", "internalLinkStatus", "duplicateWarnings",
+        "evidenceSources", "origin", "humanApproved", "approvedByUid",
+        "approvedByEmail", "approvedAt", "revision", "createdAt", "updatedAt"
+      ]
+    },
+    "ContentGapRecommendation": {
+      "title": "ContentGapRecommendation",
+      "description": "Prioritized content gap and 30/60/90-day content strategy recommendation with idempotent saving and module linking",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "websiteName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "websiteDomain": { "type": "string", "minLength": 1, "maxLength": 253 },
+        "analysisId": { "type": ["string", "null"], "maxLength": 128 },
+        "clusterId": { "type": ["string", "null"], "maxLength": 128 },
+        "clusterName": { "type": "string", "maxLength": 180 },
+        "recommendationKey": { "type": "string", "minLength": 4, "maxLength": 300 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "horizon": { "type": "string", "enum": ["30d", "60d", "90d"] },
+        "phaseLabel": { "type": "string", "maxLength": 120 },
+        "recommendedTitle": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "targetTopic": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "primaryKeyword": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "secondaryKeywords": { "type": "array" },
+        "searchIntent": { "type": "string", "enum": ["informational", "commercial", "transactional", "navigational"] },
+        "contentRole": { "type": "string", "enum": ["pillar", "supporting", "refresh_expansion", "comparison"] },
+        "contentType": { "type": "string", "enum": ["blog_post", "how_to_guide", "informational_article", "listicle", "product_comparison", "product_review", "buying_guide", "pillar_content"] },
+        "contentAngles": { "type": "array" },
+        "priorityTier": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+        "priorityScore": { "type": "number", "minimum": 0, "maximum": 100 },
+        "supportingEvidence": { "type": "array" },
+        "suggestedPillarUrl": { "type": ["string", "null"], "maxLength": 500 },
+        "suggestedInternalLinks": { "type": "array" },
+        "estimatedEffort": { "type": "string", "enum": ["Low", "Medium", "High"] },
+        "suggestedDeadline": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["suggested", "accepted", "rejected", "scheduled", "drafted", "dismissed"] },
+        "linkedArticleId": { "type": ["string", "null"], "maxLength": 128 },
+        "linkedCalendarItemId": { "type": ["string", "null"], "maxLength": 128 },
+        "linkedRefreshTaskId": { "type": ["string", "null"], "maxLength": 128 },
+        "duplicateWarnings": { "type": "array" },
+        "limitationNote": { "type": "string", "maxLength": 400 },
+        "origin": { "type": "string", "enum": ["deterministic", "ai_strategy", "competitor_gap", "manual"] },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "websiteId", "websiteName", "websiteDomain", "analysisId",
+        "clusterId", "clusterName", "recommendationKey", "idempotencyKey",
+        "horizon", "phaseLabel", "recommendedTitle", "targetTopic", "primaryKeyword",
+        "secondaryKeywords", "searchIntent", "contentRole", "contentType",
+        "contentAngles", "priorityTier", "priorityScore", "supportingEvidence",
+        "suggestedPillarUrl", "suggestedInternalLinks", "estimatedEffort",
+        "suggestedDeadline", "status", "linkedArticleId", "linkedCalendarItemId",
+        "linkedRefreshTaskId", "duplicateWarnings", "limitationNote", "origin",
+        "revision", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -593,6 +1230,22 @@
       "schema": { "$ref": "#/entities/GeneratedContent" },
       "description": "Saved and editable AI content assets scoped by ownerId"
     },
+    "/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/SeoArticle" },
+      "description": "AI Article Writer briefs, approved outlines, rich drafts, SEO metadata, editorial workflow, and live analysis scoped by ownerId"
+    },
+    "/articleRevisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/ArticleRevision" },
+      "description": "Immutable article content and SEO metadata revision snapshots scoped by ownerId and articleId"
+    },
+    "/editorialComments/{commentId}": {
+      "schema": { "$ref": "#/entities/EditorialComment" },
+      "description": "Immutable editorial review comments and transition logs scoped by ownerId and articleId"
+    },
+    "/contentCalendarItems/{itemId}": {
+      "schema": { "$ref": "#/entities/ContentCalendarItem" },
+      "description": "SEO Content Calendar items scoped by ownerId with optional website and linked article ownership enforcement"
+    },
     "/visitorEvents/{eventId}": {
       "schema": { "$ref": "#/entities/VisitorEvent" },
       "description": "Visitor pageviews and conversion events scoped by ownerId and websiteId"
@@ -628,6 +1281,58 @@
     "/analyticsSnapshots/{snapId}": {
       "schema": { "$ref": "#/entities/AnalyticsSnapshot" },
       "description": "Verified Google Analytics 4 snapshots scoped by ownerId and websiteId"
+    },
+    "/copilotConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/CopilotConversation" },
+      "description": "AI SEO Copilot conversations scoped by ownerId and optional websiteId"
+    },
+    "/copilotMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/CopilotMessage" },
+      "description": "AI SEO Copilot messages, evidence citations, and editable advisory action plans scoped by ownerId and conversationId"
+    },
+    "/gscPropertyMappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/GscPropertyMapping" },
+      "description": "Explicit website-to-GSC-property bindings scoped by ownerId and websiteId"
+    },
+    "/gscHistoricalSnapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/GscHistoricalSnapshot" },
+      "description": "Historical Search Console telemetry snapshots with weighted metrics, comparisons, and cannibalization pairs"
+    },
+    "/gscPerformanceAlerts/{alertId}": {
+      "schema": { "$ref": "#/entities/GscPerformanceAlert" },
+      "description": "Persisted deduplicated Search Console & ranking performance alerts scoped by ownerId and websiteId"
+    },
+    "/contentRefreshTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/ContentRefreshTask" },
+      "description": "Content refresh decay analysis, immutable original snapshot, AI proposals, explicit human approval, and post-refresh performance tracking"
+    },
+    "/contentRefreshRevisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/ContentRefreshRevision" },
+      "description": "Immutable content refresh draft revision snapshots scoped by ownerId and taskId"
+    },
+    "/internalLinkGraphs/{graphId}": {
+      "schema": { "$ref": "#/entities/InternalLinkGraphSnapshot" },
+      "description": "Website internal link graph analyses, edges, orphan/broken/redirect issues, and bounded topical summaries"
+    },
+    "/internalLinkRecommendations/{recId}": {
+      "schema": { "$ref": "#/entities/InternalLinkRecommendation" },
+      "description": "Contextual internal link recommendations, anchor edits, human approval gates, and preparation state"
+    },
+    "/internalLinkRevisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/InternalLinkRevision" },
+      "description": "Immutable internal link draft and anchor revision snapshots scoped by ownerId and recommendationId"
+    },
+    "/contentGapAnalyses/{analysisId}": {
+      "schema": { "$ref": "#/entities/ContentGapAnalysis" },
+      "description": "Evidence-based content gap and topical coverage analyses scoped by ownerId and websiteId"
+    },
+    "/topicClusters/{clusterId}": {
+      "schema": { "$ref": "#/entities/TopicCluster" },
+      "description": "Editable topic clusters with pillar/supporting pages and explicit human approval gates"
+    },
+    "/contentGapRecommendations/{recId}": {
+      "schema": { "$ref": "#/entities/ContentGapRecommendation" },
+      "description": "Prioritized content gap and 30/60/90-day strategy recommendations with idempotent saving and module linking"
     }
   }
 }

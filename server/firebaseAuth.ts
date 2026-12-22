@@ -100,13 +100,23 @@ export function getPublicFirebaseClientConfig(requestHost?: string) {
 // Cached Google public X.509 certificates for Firebase Auth ID tokens
 let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
-async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+export interface VerifiedFirebaseAuthWithClaims extends VerifiedFirebaseAuth {
+  expiresAtMs: number;
+  claims: Record<string, unknown>;
+}
+
+async function getGooglePublicCerts(
+  forceRefresh = false,
+  fetchFn?: typeof fetch
+): Promise<Record<string, string>> {
   const now = Date.now();
-  if (!forceRefresh && cachedCerts && cachedCerts.expiresAt > now) {
+  const useCache = !fetchFn;
+  if (useCache && !forceRefresh && cachedCerts && cachedCerts.expiresAt > now) {
     return cachedCerts.certs;
   }
 
-  const res = await fetch(
+  const impl = fetchFn ?? globalThis.fetch;
+  const res = await impl(
     'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
   );
   if (!res.ok) {
@@ -116,7 +126,9 @@ async function getGooglePublicCerts(forceRefresh = false): Promise<Record<string
   const cc = res.headers.get('cache-control') || '';
   const match = cc.match(/max-age=(\d+)/i);
   const maxAgeSec = match ? Math.max(60, Number(match[1])) : 3600;
-  cachedCerts = { certs, expiresAt: now + maxAgeSec * 1000 };
+  if (useCache) {
+    cachedCerts = { certs, expiresAt: now + maxAgeSec * 1000 };
+  }
   return certs;
 }
 
@@ -126,32 +138,26 @@ function decodeBase64UrlJson<T = Record<string, unknown>>(segment: string): T {
   return JSON.parse(jsonStr) as T;
 }
 
-export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseAuth> {
+export async function verifyFirebaseIdTokenWithClaims(
+  idToken: string,
+  options?: { expectedProjectId?: string; nowMs?: number; fetchFn?: typeof fetch }
+): Promise<VerifiedFirebaseAuthWithClaims> {
   const parts = idToken.split('.');
   if (parts.length !== 3) {
     throw new Error('Malformed Firebase ID token.');
   }
   const [headerB64, payloadB64, sigB64] = parts;
   const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
-  const payload = decodeBase64UrlJson<{
-    aud?: string;
-    iss?: string;
-    sub?: string;
-    exp?: number;
-    iat?: number;
-    auth_time?: number;
-    email?: string;
-    email_verified?: boolean;
-  }>(payloadB64);
+  const payload = decodeBase64UrlJson<Record<string, unknown>>(payloadB64);
 
-  if (header.alg !== 'RS256' || !header.kid) {
+  if (header.alg !== 'RS256' || !header.kid || typeof header.kid !== 'string') {
     throw new Error('Unsupported Firebase token signing algorithm.');
   }
 
-  let certs = await getGooglePublicCerts(false);
+  let certs = await getGooglePublicCerts(false, options?.fetchFn);
   let pem = certs[header.kid];
   if (!pem) {
-    certs = await getGooglePublicCerts(true);
+    certs = await getGooglePublicCerts(true, options?.fetchFn);
     pem = certs[header.kid];
   }
   if (!pem) {
@@ -167,29 +173,44 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFi
     throw new Error('Invalid Firebase ID token signature.');
   }
 
-  const cfg = getFirebaseConfig();
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== cfg.projectId) {
+  const expectedProjectId = options?.expectedProjectId ?? getFirebaseConfig().projectId;
+  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
+  if (payload.aud !== expectedProjectId) {
     throw new Error('Firebase token audience mismatch.');
   }
-  if (payload.iss !== `https://securetoken.google.com/${cfg.projectId}`) {
+  if (payload.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
     throw new Error('Firebase token issuer mismatch.');
   }
   if (!payload.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) {
     throw new Error('Invalid Firebase token subject.');
   }
-  if (!payload.exp || payload.exp <= nowSec) {
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec) {
     throw new Error('Firebase ID token has expired. Please refresh your session.');
   }
-  if (payload.iat && payload.iat > nowSec + 300) {
+  if (
+    typeof payload.iat === 'number' &&
+    (!Number.isFinite(payload.iat) || payload.iat > nowSec + 300)
+  ) {
     throw new Error('Firebase token issued in the future.');
   }
 
   return {
     uid: payload.sub,
     email: String(payload.email || ''),
-    emailVerified: Boolean(payload.email_verified),
+    emailVerified: payload.email_verified === true,
     idToken,
+    expiresAtMs: payload.exp * 1000,
+    claims: payload,
+  };
+}
+
+export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseAuth> {
+  const verified = await verifyFirebaseIdTokenWithClaims(idToken);
+  return {
+    uid: verified.uid,
+    email: verified.email,
+    emailVerified: verified.emailVerified,
+    idToken: verified.idToken,
   };
 }
 
@@ -305,19 +326,82 @@ function getFirestoreBase() {
 
 export class FirestoreRestError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'FirestoreRestError';
     this.status = status;
+    this.code = code;
   }
 }
 
-export async function fsGetDoc<T = Record<string, unknown>>(
+function parseFirestoreErrorCode(resStatus: number, rawText: string): string | undefined {
+  try {
+    const parsed = JSON.parse(rawText) as { error?: { status?: string } };
+    if (parsed?.error?.status && typeof parsed.error.status === 'string') {
+      return parsed.error.status;
+    }
+  } catch {
+    // ignore non-JSON body
+  }
+  if (resStatus === 409) return 'ALREADY_EXISTS';
+  if (resStatus === 404) return 'NOT_FOUND';
+  if (resStatus === 403) return 'PERMISSION_DENIED';
+  return undefined;
+}
+
+export function isFirestoreConflictError(err: unknown): boolean {
+  if (!(err instanceof FirestoreRestError)) return false;
+  if (err.code === 'INVALID_CONCURRENCY_METADATA') return false;
+  if (err.status === 409) return true;
+  return (
+    err.code === 'FAILED_PRECONDITION' ||
+    err.code === 'ALREADY_EXISTS' ||
+    err.code === 'ABORTED'
+  );
+}
+
+export function isFirestoreConcurrencyMetadataError(err: unknown): boolean {
+  return err instanceof FirestoreRestError && err.code === 'INVALID_CONCURRENCY_METADATA';
+}
+
+const FIRESTORE_TIMESTAMP_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Validates a Firestore RFC 3339 timestamp string while preserving full sub-millisecond
+ * (microsecond/nanosecond) precision on the original string.
+ */
+export function isValidFirestoreTimestamp(ts: unknown): ts is string {
+  if (typeof ts !== 'string' || !ts || ts.trim() !== ts) return false;
+  if (!FIRESTORE_TIMESTAMP_RE.test(ts)) return false;
+  const ms = Date.parse(ts);
+  if (!Number.isFinite(ms)) return false;
+  const [y, m, d] = ts.slice(0, 10).split('-').map(Number);
+  const hh = Number(ts.slice(11, 13));
+  const mm = Number(ts.slice(14, 16));
+  const ss = Number(ts.slice(17, 19));
+  if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) return false;
+  const utcCheck = new Date(Date.UTC(y, m - 1, d));
+  return (
+    utcCheck.getUTCFullYear() === y &&
+    utcCheck.getUTCMonth() === m - 1 &&
+    utcCheck.getUTCDate() === d
+  );
+}
+
+export interface FsDocWithMeta<T = Record<string, unknown>> {
+  data: T & { id: string };
+  updateTime: string;
+  createTime?: string;
+}
+
+export async function fsGetDocWithMeta<T = Record<string, unknown>>(
   idToken: string,
   collectionPath: string,
   docId: string,
   signal?: AbortSignal
-): Promise<(T & { id: string }) | null> {
+): Promise<FsDocWithMeta<T> | null> {
   const { rootUrl } = getFirestoreBase();
   const res = await fetch(`${rootUrl}/${collectionPath}/${encodeURIComponent(docId)}`, {
     headers: { Authorization: `Bearer ${idToken}` },
@@ -326,10 +410,33 @@ export async function fsGetDoc<T = Record<string, unknown>>(
   if (res.status === 404) return null;
   if (!res.ok) {
     const text = await res.text();
-    throw new FirestoreRestError(`Firestore read failed (${res.status}): ${text.slice(0, 300)}`, res.status);
+    throw new FirestoreRestError(
+      `Firestore read failed (${res.status}): ${text.slice(0, 300)}`,
+      res.status,
+      parseFirestoreErrorCode(res.status, text)
+    );
   }
-  const raw = (await res.json()) as { name: string; fields?: Record<string, FsValue> };
-  return decodeFsDocument<T>(raw);
+  const raw = (await res.json()) as {
+    name: string;
+    fields?: Record<string, FsValue>;
+    updateTime?: string;
+    createTime?: string;
+  };
+  return {
+    data: decodeFsDocument<T>(raw),
+    updateTime: typeof raw.updateTime === 'string' ? raw.updateTime : '',
+    createTime: typeof raw.createTime === 'string' ? raw.createTime : undefined,
+  };
+}
+
+export async function fsGetDoc<T = Record<string, unknown>>(
+  idToken: string,
+  collectionPath: string,
+  docId: string,
+  signal?: AbortSignal
+): Promise<(T & { id: string }) | null> {
+  const result = await fsGetDocWithMeta<T>(idToken, collectionPath, docId, signal);
+  return result ? result.data : null;
 }
 
 export async function fsCreateDoc(
@@ -368,8 +475,18 @@ export async function fsCreateDoc(
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Firestore create failed (${res.status}): ${text.slice(0, 350)}`);
+    throw new FirestoreRestError(
+      `Firestore create failed (${res.status}): ${text.slice(0, 350)}`,
+      res.status,
+      parseFirestoreErrorCode(res.status, text)
+    );
   }
+}
+
+export interface FsUpdateOptions {
+  setUpdatedAt?: boolean;
+  expectedUpdateTime?: string;
+  requireUpdateTime?: boolean;
 }
 
 export async function fsUpdateDoc(
@@ -377,8 +494,36 @@ export async function fsUpdateDoc(
   collectionPath: string,
   docId: string,
   fieldsObj: Record<string, unknown>,
-  setUpdatedAt = true
+  setUpdatedAtOrOptions: boolean | FsUpdateOptions = true
 ): Promise<void> {
+  const isOptionsObj =
+    typeof setUpdatedAtOrOptions === 'object' && setUpdatedAtOrOptions !== null;
+  const setUpdatedAt = isOptionsObj
+    ? setUpdatedAtOrOptions.setUpdatedAt ?? true
+    : setUpdatedAtOrOptions;
+  const requireUpdateTime = isOptionsObj && setUpdatedAtOrOptions.requireUpdateTime === true;
+  const hasExpectedProp =
+    isOptionsObj && Object.prototype.hasOwnProperty.call(setUpdatedAtOrOptions, 'expectedUpdateTime');
+  const rawExpectedUpdateTime = isOptionsObj ? setUpdatedAtOrOptions.expectedUpdateTime : undefined;
+
+  let validatedUpdateTime: string | undefined;
+  if (requireUpdateTime || (hasExpectedProp && rawExpectedUpdateTime !== undefined)) {
+    if (!isValidFirestoreTimestamp(rawExpectedUpdateTime)) {
+      throw new FirestoreRestError(
+        'Valid Firestore updateTime concurrency metadata is required for this update.',
+        409,
+        'INVALID_CONCURRENCY_METADATA'
+      );
+    }
+    validatedUpdateTime = rawExpectedUpdateTime;
+  } else if (hasExpectedProp && requireUpdateTime) {
+    throw new FirestoreRestError(
+      'Valid Firestore updateTime concurrency metadata is required for this update.',
+      409,
+      'INVALID_CONCURRENCY_METADATA'
+    );
+  }
+
   const { rootUrl, docPrefix } = getFirestoreBase();
   const fields: Record<string, FsValue> = {};
   const fieldPaths: string[] = [];
@@ -398,7 +543,7 @@ export async function fsUpdateDoc(
       fields,
     },
     updateMask: { fieldPaths },
-    currentDocument: { exists: true },
+    currentDocument: validatedUpdateTime ? { updateTime: validatedUpdateTime } : { exists: true },
   };
   if (setUpdatedAt) {
     write.updateTransforms = [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }];
@@ -414,23 +559,54 @@ export async function fsUpdateDoc(
   });
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Firestore update failed (${res.status}): ${text.slice(0, 350)}`);
+    throw new FirestoreRestError(
+      `Firestore update failed (${res.status}): ${text.slice(0, 350)}`,
+      res.status,
+      parseFirestoreErrorCode(res.status, text)
+    );
   }
 }
 
 export async function fsDeleteDoc(
   idToken: string,
   collectionPath: string,
-  docId: string
+  docId: string,
+  options?: { expectedUpdateTime?: string; requireUpdateTime?: boolean }
 ): Promise<void> {
   const { rootUrl } = getFirestoreBase();
-  const res = await fetch(`${rootUrl}/${collectionPath}/${encodeURIComponent(docId)}`, {
+  const requireUpdateTime = options?.requireUpdateTime === true;
+  const hasExpectedProp =
+    Boolean(options) && Object.prototype.hasOwnProperty.call(options, 'expectedUpdateTime');
+
+  let validatedUpdateTime: string | undefined;
+  if (requireUpdateTime || (hasExpectedProp && options?.expectedUpdateTime !== undefined)) {
+    if (!isValidFirestoreTimestamp(options?.expectedUpdateTime)) {
+      throw new FirestoreRestError(
+        'Valid Firestore updateTime concurrency metadata is required for this deletion.',
+        409,
+        'INVALID_CONCURRENCY_METADATA'
+      );
+    }
+    validatedUpdateTime = options.expectedUpdateTime;
+  }
+
+  const qs = validatedUpdateTime
+    ? `?currentDocument.updateTime=${encodeURIComponent(validatedUpdateTime)}`
+    : '';
+  const res = await fetch(`${rootUrl}/${collectionPath}/${encodeURIComponent(docId)}${qs}`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${idToken}` },
   });
-  if (!res.ok && res.status !== 404) {
+  if (res.status === 404 && !validatedUpdateTime && !requireUpdateTime) {
+    return;
+  }
+  if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Firestore delete failed (${res.status}): ${text.slice(0, 300)}`);
+    throw new FirestoreRestError(
+      `Firestore delete failed (${res.status}): ${text.slice(0, 300)}`,
+      res.status,
+      parseFirestoreErrorCode(res.status, text)
+    );
   }
 }
 
