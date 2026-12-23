@@ -220,9 +220,11 @@ describe('RankPilot On-Page SEO Timeout & Reliability Regression Suite', () => {
     assert.equal('memory' in fnCfg, false);
     assert.equal('regions' in fnCfg, false);
     assert.equal(vercelCfg.rewrites?.length, 4);
+    const firebaseCfg = JSON.parse(fs.readFileSync(path.resolve('./firebase-applet-config.json'), 'utf8')) as { authDomain: string };
+    assert.ok(firebaseCfg.authDomain);
     assert.deepEqual(vercelCfg.rewrites?.[0], {
       source: '/__/auth/(.*)',
-      destination: 'https://gen-lang-client-0459883385.firebaseapp.com/__/auth/$1',
+      destination: `https://${firebaseCfg.authDomain}/__/auth/$1`,
     });
     assert.deepEqual(vercelCfg.rewrites?.[1], {
       source: '/__/firebase/init.json',

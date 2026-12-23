@@ -7,13 +7,19 @@
   "rewrites": [
     {
       "source": "/__/auth/(.*)",
-      "destination": "https://gen-lang-client-0459883385.firebaseapp.com/__/auth/$1"
+      "destination": "https://rankpilot-ai-staging.firebaseapp.com/__/auth/$1"
     },
     {
       "source": "/__/firebase/init.json",
       "destination": "/api/firebase-init"
     },
-    { "source": "/api/(.*)", "destination": "/api/index.ts" },
-    { "source": "/(.*)", "destination": "/index.html" }
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index.ts"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
   ]
 }

@@ -899,44 +899,82 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidContentRefreshTask(data) {
-      return isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
-        && isValidId(data.websiteId)
-        && isStr(data.websiteName, 1, 120)
-        && isStr(data.websiteDomain, 1, 253)
-        && isStr(data.targetUrl, 4, 500)
-        && isStr(data.candidateKey, 4, 640)
-        && isStr(data.idempotencyKey, 0, 128)
-        && isStr(data.title, 1, 300)
-        && isStr(data.primaryKeyword, 0, 200)
-        && data.secondaryKeywords is list && data.secondaryKeywords.size() <= 15
-        && data.status in ['identified', 'planned', 'in_progress', 'ready_for_review', 'approved', 'completed', 'dismissed']
-        && data.signals is list && data.signals.size() <= 15
-        && data.priority is map
-        && data.dataQuality in ['complete', 'partial', 'gsc_missing', 'no_baseline', 'no_dates']
-        && data.limitations is list && data.limitations.size() <= 15
-        && data.originalSnapshot is map
-        && (data.proposedRefresh == null || data.proposedRefresh is map)
-        && data.sectionSuggestions is list && data.sectionSuggestions.size() <= 30
-        && data.beforeSeoScore is number && data.beforeSeoScore >= 0 && data.beforeSeoScore <= 100
-        && data.afterSeoScore is number && data.afterSeoScore >= 0 && data.afterSeoScore <= 100
-        && data.humanApproved is bool
-        && (!(data.status in ['approved', 'completed']) || data.humanApproved == true)
-        && (!data.humanApproved || (isStr(data.approvedByUid, 1, 128) && data.approvedByUid == request.auth.uid && isStr(data.approvedAt, 8, 64) && isStr(data.approvedContentHash, 4, 128)))
-        && (data.approvedByUid == null || isStr(data.approvedByUid, 1, 128))
-        && (data.approvedByEmail == null || isStr(data.approvedByEmail, 0, 254))
-        && (data.approvedAt == null || isStr(data.approvedAt, 8, 64))
-        && (data.approvedContentHash == null || isStr(data.approvedContentHash, 4, 128))
-        && (data.completedAt == null || isStr(data.completedAt, 8, 64))
-        && (data.linkedCalendarItemId == null || isValidId(data.linkedCalendarItemId))
-        && (data.linkedArticleId == null || isValidId(data.linkedArticleId))
-        && (data.postRefreshMetrics == null || data.postRefreshMetrics is map)
-        && data.auditTrail is list && data.auditTrail.size() <= 100
-        && data.latestRevisionNumber is int && data.latestRevisionNumber >= 1 && data.latestRevisionNumber <= 100000
-        && data.revision is int && data.revision >= 1 && data.revision <= 10000000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidApprovalFields(d) {
+      return (d.humanApproved == false
+          && (d.approvedByUid == null || (d.approvedByUid is string && d.approvedByUid.size() >= 1 && d.approvedByUid.size() <= 128))
+          && (d.approvedAt == null || (d.approvedAt is string && d.approvedAt.size() >= 8 && d.approvedAt.size() <= 64))
+          && (d.approvedContentHash == null || (d.approvedContentHash is string && d.approvedContentHash.size() >= 4 && d.approvedContentHash.size() <= 128)))
+        || (d.humanApproved == true
+          && d.approvedByUid == request.auth.uid
+          && d.approvedAt is string && d.approvedAt.size() >= 8 && d.approvedAt.size() <= 64
+          && d.approvedContentHash is string && d.approvedContentHash.size() >= 4 && d.approvedContentHash.size() <= 128);
+    }
+
+    function isValidContentRefreshTask(d) {
+      return d.status in ['identified', 'planned', 'in_progress', 'ready_for_review', 'approved', 'completed', 'dismissed']
+        && (d.humanApproved == true || !(d.status in ['approved', 'completed']))
+        && isValidApprovalFields(d)
+        && (d.approvedByEmail == null || (d.approvedByEmail is string && d.approvedByEmail.size() <= 254))
+        && d.websiteName is string && d.websiteName.size() >= 1 && d.websiteName.size() <= 120
+        && d.websiteDomain is string && d.websiteDomain.size() >= 1 && d.websiteDomain.size() <= 253
+        && d.title is string && d.title.size() >= 1 && d.title.size() <= 300
+        && d.primaryKeyword is string && d.primaryKeyword.size() <= 200
+        && d.secondaryKeywords is list && d.secondaryKeywords.size() <= 15
+        && d.signals is list && d.signals.size() <= 15
+        && d.priority is map
+        && d.dataQuality in ['complete', 'partial', 'gsc_missing', 'no_baseline', 'no_dates']
+        && d.limitations is list && d.limitations.size() <= 15
+        && (d.proposedRefresh == null || d.proposedRefresh is map)
+        && d.sectionSuggestions is list && d.sectionSuggestions.size() <= 30
+        && d.beforeSeoScore is number && d.beforeSeoScore >= 0 && d.beforeSeoScore <= 100
+        && d.afterSeoScore is number && d.afterSeoScore >= 0 && d.afterSeoScore <= 100
+        && (d.completedAt == null || (d.completedAt is string && d.completedAt.size() >= 8 && d.completedAt.size() <= 64))
+        && (d.postRefreshMetrics == null || d.postRefreshMetrics is map)
+        && d.auditTrail is list && d.auditTrail.size() <= 100;
+    }
+
+    function canCreateContentRefreshTask(d) {
+      return d.size() == 34
+        && d.ownerId == request.auth.uid && isValidId(request.auth.uid)
+        && d.revision == 1 && d.latestRevisionNumber == 1
+        && d.createdAt == request.time && d.updatedAt == request.time
+        && isValidContentRefreshTask(d)
+        && d.targetUrl is string && d.targetUrl.size() >= 4 && d.targetUrl.size() <= 500
+        && d.candidateKey is string && d.candidateKey.size() >= 4 && d.candidateKey.size() <= 640
+        && d.idempotencyKey is string && d.idempotencyKey.size() <= 128
+        && d.originalSnapshot is map
+        && d.keys().hasOnly([
+          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'targetUrl',
+          'candidateKey', 'idempotencyKey', 'title', 'primaryKeyword', 'secondaryKeywords',
+          'status', 'signals', 'priority', 'dataQuality', 'limitations', 'originalSnapshot',
+          'proposedRefresh', 'sectionSuggestions', 'beforeSeoScore', 'afterSeoScore',
+          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
+          'approvedContentHash', 'completedAt', 'linkedCalendarItemId', 'linkedArticleId',
+          'postRefreshMetrics', 'auditTrail', 'latestRevisionNumber', 'revision',
+          'createdAt', 'updatedAt'
+        ])
+        && ownsWebsite(d.websiteId)
+        && (d.linkedArticleId == null || ownsArticle(d.linkedArticleId))
+        && (d.linkedCalendarItemId == null || ownsCalendarItem(d.linkedCalendarItemId));
+    }
+
+    function canUpdateContentRefreshTask(d, prev) {
+      return prev.ownerId == request.auth.uid
+        && d.revision == prev.revision + 1 && d.revision >= 1 && d.revision <= 10000000
+        && d.updatedAt == request.time
+        && d.size() == 34
+        && d.latestRevisionNumber is int && d.latestRevisionNumber >= 1 && d.latestRevisionNumber <= 100000
+        && d.diff(prev).affectedKeys().hasOnly([
+          'websiteName', 'websiteDomain', 'title', 'primaryKeyword', 'secondaryKeywords',
+          'status', 'signals', 'priority', 'dataQuality', 'limitations',
+          'proposedRefresh', 'sectionSuggestions', 'beforeSeoScore', 'afterSeoScore',
+          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
+          'approvedContentHash', 'completedAt', 'linkedCalendarItemId', 'linkedArticleId',
+          'postRefreshMetrics', 'auditTrail', 'latestRevisionNumber', 'revision', 'updatedAt'
+        ])
+        && isValidContentRefreshTask(d)
+        && (d.linkedArticleId == prev.linkedArticleId || d.linkedArticleId == null || ownsArticle(d.linkedArticleId))
+        && (d.linkedCalendarItemId == prev.linkedCalendarItemId || d.linkedCalendarItemId == null || ownsCalendarItem(d.linkedCalendarItemId));
     }
 
     function isValidContentRefreshRevision(data) {
@@ -988,55 +1026,87 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidInternalLinkRecommendation(data) {
-      return isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
-        && isValidId(data.websiteId)
-        && isStr(data.websiteName, 1, 120)
-        && isStr(data.websiteDomain, 1, 253)
-        && (data.graphId == null || isValidId(data.graphId))
-        && isStr(data.pairKey, 4, 640)
-        && isStr(data.idempotencyKey, 0, 128)
-        && isStr(data.sourceUrl, 4, 500)
-        && isStr(data.sourceTitle, 1, 300)
-        && (data.sourceArticleId == null || isValidId(data.sourceArticleId))
-        && (data.sourceWpEntityId == null || isValidId(data.sourceWpEntityId))
-        && (data.sourceWpRemoteId == null || (data.sourceWpRemoteId is int && data.sourceWpRemoteId >= 0))
-        && (data.sourceWpEntityType == null || data.sourceWpEntityType in ['product', 'category', 'page', 'post'])
-        && isStr(data.destinationUrl, 4, 500)
-        && isStr(data.destinationTitle, 1, 300)
-        && data.destinationVerifiedInCatalog is bool
-        && data.destinationVerifiedInCatalog == true
-        && isStr(data.anchorText, 1, 240)
-        && isStr(data.originalAnchorText, 1, 240)
-        && isStr(data.suggestedPlacement, 0, 400)
-        && isStr(data.contextSnippet, 0, 1200)
-        && isStr(data.topicalRelevanceReason, 0, 1000)
-        && data.priorityTier in ['Critical', 'High', 'Medium', 'Low']
-        && data.opportunityScore is number && data.opportunityScore >= 0 && data.opportunityScore <= 100
-        && data.opportunityBreakdown is map
-        && data.evidence is list && data.evidence.size() <= 15
-        && data.limitations is list && data.limitations.size() <= 15
-        && data.status in ['identified', 'suggested', 'in_review', 'approved', 'rejected', 'prepared', 'dismissed']
-        && isStr(data.originalContentSnapshot, 0, 180000)
-        && isStr(data.proposedContentMarkdown, 0, 180000)
-        && isStr(data.proposedContentHtml, 0, 250000)
-        && data.humanApproved is bool
-        && (!(data.status in ['approved', 'prepared']) || data.humanApproved == true)
-        && (!data.humanApproved || (isStr(data.approvedByUid, 1, 128) && data.approvedByUid == request.auth.uid && isStr(data.approvedAt, 8, 64) && isStr(data.approvedContentHash, 4, 128)))
-        && (data.approvedByUid == null || isStr(data.approvedByUid, 1, 128))
-        && (data.approvedByEmail == null || isStr(data.approvedByEmail, 0, 254))
-        && (data.approvedAt == null || isStr(data.approvedAt, 8, 64))
-        && (data.approvedContentHash == null || isStr(data.approvedContentHash, 4, 128))
-        && (data.preparedAt == null || isStr(data.preparedAt, 8, 64))
-        && data.isAppliedOnLiveSite is bool
-        && isStr(data.liveVerificationNote, 0, 400)
-        && isStr(data.modelUsed, 0, 120)
-        && data.auditTrail is list && data.auditTrail.size() <= 100
-        && data.latestRevisionNumber is int && data.latestRevisionNumber >= 1 && data.latestRevisionNumber <= 100000
-        && data.revision is int && data.revision >= 1 && data.revision <= 10000000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidInternalLinkRecommendation(d) {
+      return d.destinationVerifiedInCatalog == true
+        && d.status in ['identified', 'suggested', 'in_review', 'approved', 'rejected', 'prepared', 'dismissed']
+        && (d.humanApproved == true || !(d.status in ['approved', 'prepared']))
+        && isValidApprovalFields(d)
+        && (d.approvedByEmail == null || (d.approvedByEmail is string && d.approvedByEmail.size() <= 254))
+        && d.websiteName is string && d.websiteName.size() >= 1 && d.websiteName.size() <= 120
+        && d.websiteDomain is string && d.websiteDomain.size() >= 1 && d.websiteDomain.size() <= 253
+        && (d.graphId == null || isValidId(d.graphId))
+        && d.sourceTitle is string && d.sourceTitle.size() >= 1 && d.sourceTitle.size() <= 300
+        && d.destinationUrl is string && d.destinationUrl.size() >= 4 && d.destinationUrl.size() <= 500
+        && d.destinationTitle is string && d.destinationTitle.size() >= 1 && d.destinationTitle.size() <= 300
+        && d.anchorText is string && d.anchorText.size() >= 1 && d.anchorText.size() <= 240
+        && d.suggestedPlacement is string && d.suggestedPlacement.size() <= 400
+        && d.contextSnippet is string && d.contextSnippet.size() <= 1200
+        && d.topicalRelevanceReason is string && d.topicalRelevanceReason.size() <= 1000
+        && d.priorityTier in ['Critical', 'High', 'Medium', 'Low']
+        && d.opportunityScore is number && d.opportunityScore >= 0 && d.opportunityScore <= 100
+        && d.opportunityBreakdown is map
+        && d.evidence is list && d.evidence.size() <= 15
+        && d.limitations is list && d.limitations.size() <= 15
+        && d.proposedContentMarkdown is string && d.proposedContentMarkdown.size() <= 180000
+        && d.proposedContentHtml is string && d.proposedContentHtml.size() <= 250000
+        && (d.preparedAt == null || (d.preparedAt is string && d.preparedAt.size() >= 8 && d.preparedAt.size() <= 64))
+        && d.isAppliedOnLiveSite is bool
+        && d.liveVerificationNote is string && d.liveVerificationNote.size() <= 400
+        && d.modelUsed is string && d.modelUsed.size() <= 120
+        && d.auditTrail is list && d.auditTrail.size() <= 100;
+    }
+
+    function canCreateInternalLinkRecommendation(d) {
+      return d.size() == 44
+        && d.ownerId == request.auth.uid && isValidId(request.auth.uid)
+        && d.revision == 1 && d.latestRevisionNumber == 1
+        && d.createdAt == request.time && d.updatedAt == request.time
+        && isValidInternalLinkRecommendation(d)
+        && d.pairKey is string && d.pairKey.size() >= 4 && d.pairKey.size() <= 640
+        && d.idempotencyKey is string && d.idempotencyKey.size() <= 128
+        && d.sourceUrl is string && d.sourceUrl.size() >= 4 && d.sourceUrl.size() <= 500
+        && (d.sourceWpEntityId == null || isValidId(d.sourceWpEntityId))
+        && (d.sourceWpRemoteId == null || (d.sourceWpRemoteId is int && d.sourceWpRemoteId >= 0))
+        && (d.sourceWpEntityType == null || d.sourceWpEntityType in ['product', 'category', 'page', 'post'])
+        && d.originalAnchorText is string && d.originalAnchorText.size() >= 1 && d.originalAnchorText.size() <= 240
+        && d.originalContentSnapshot is string && d.originalContentSnapshot.size() <= 180000
+        && d.keys().hasOnly([
+          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'graphId', 'pairKey',
+          'idempotencyKey', 'sourceUrl', 'sourceTitle', 'sourceArticleId',
+          'sourceWpEntityId', 'sourceWpRemoteId', 'sourceWpEntityType',
+          'destinationUrl', 'destinationTitle', 'destinationVerifiedInCatalog',
+          'anchorText', 'originalAnchorText', 'suggestedPlacement', 'contextSnippet',
+          'topicalRelevanceReason', 'priorityTier', 'opportunityScore',
+          'opportunityBreakdown', 'evidence', 'limitations', 'status',
+          'originalContentSnapshot', 'proposedContentMarkdown', 'proposedContentHtml',
+          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
+          'approvedContentHash', 'preparedAt', 'isAppliedOnLiveSite',
+          'liveVerificationNote', 'modelUsed', 'auditTrail', 'latestRevisionNumber',
+          'revision', 'createdAt', 'updatedAt'
+        ])
+        && ownsWebsite(d.websiteId)
+        && (d.sourceArticleId == null || ownsArticle(d.sourceArticleId));
+    }
+
+    function canUpdateInternalLinkRecommendation(d, prev) {
+      return prev.ownerId == request.auth.uid
+        && d.revision == prev.revision + 1 && d.revision >= 1 && d.revision <= 10000000
+        && d.updatedAt == request.time
+        && d.size() == 44
+        && d.latestRevisionNumber is int && d.latestRevisionNumber >= 1 && d.latestRevisionNumber <= 100000
+        && d.diff(prev).affectedKeys().hasOnly([
+          'websiteName', 'websiteDomain', 'graphId', 'sourceTitle',
+          'destinationUrl', 'destinationTitle', 'destinationVerifiedInCatalog',
+          'anchorText', 'suggestedPlacement', 'contextSnippet',
+          'topicalRelevanceReason', 'priorityTier', 'opportunityScore',
+          'opportunityBreakdown', 'evidence', 'limitations', 'status',
+          'proposedContentMarkdown', 'proposedContentHtml',
+          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
+          'approvedContentHash', 'preparedAt', 'isAppliedOnLiveSite',
+          'liveVerificationNote', 'modelUsed', 'auditTrail', 'latestRevisionNumber',
+          'revision', 'updatedAt'
+        ])
+        && isValidInternalLinkRecommendation(d);
     }
 
     function isValidInternalLinkRevision(data) {
@@ -1118,44 +1188,79 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidContentGapRecommendation(data) {
-      return isValidId(data.ownerId)
-        && data.ownerId == request.auth.uid
-        && isValidId(data.websiteId)
-        && isStr(data.websiteName, 1, 120)
-        && isStr(data.websiteDomain, 1, 253)
-        && (data.analysisId == null || isValidId(data.analysisId))
-        && (data.clusterId == null || isValidId(data.clusterId))
-        && isStr(data.clusterName, 0, 180)
-        && isStr(data.recommendationKey, 4, 300)
-        && isStr(data.idempotencyKey, 0, 128)
-        && data.horizon in ['30d', '60d', '90d']
-        && isStr(data.phaseLabel, 0, 120)
-        && isStr(data.recommendedTitle, 1, 300)
-        && isStr(data.targetTopic, 1, 240)
-        && isStr(data.primaryKeyword, 1, 200)
-        && data.secondaryKeywords is list && data.secondaryKeywords.size() <= 15
-        && data.searchIntent in ['informational', 'commercial', 'transactional', 'navigational']
-        && data.contentRole in ['pillar', 'supporting', 'refresh_expansion', 'comparison']
-        && data.contentType in ['blog_post', 'how_to_guide', 'informational_article', 'listicle', 'product_comparison', 'product_review', 'buying_guide', 'pillar_content']
-        && data.contentAngles is list && data.contentAngles.size() <= 10
-        && data.priorityTier in ['Critical', 'High', 'Medium', 'Low']
-        && data.priorityScore is number && data.priorityScore >= 0 && data.priorityScore <= 100
-        && data.supportingEvidence is list && data.supportingEvidence.size() <= 15
-        && (data.suggestedPillarUrl == null || isStr(data.suggestedPillarUrl, 0, 500))
-        && data.suggestedInternalLinks is list && data.suggestedInternalLinks.size() <= 15
-        && data.estimatedEffort in ['Low', 'Medium', 'High']
-        && isStr(data.suggestedDeadline, 0, 32)
-        && data.status in ['suggested', 'accepted', 'rejected', 'scheduled', 'drafted', 'dismissed']
-        && (data.linkedArticleId == null || isValidId(data.linkedArticleId))
-        && (data.linkedCalendarItemId == null || isValidId(data.linkedCalendarItemId))
-        && (data.linkedRefreshTaskId == null || isValidId(data.linkedRefreshTaskId))
-        && data.duplicateWarnings is list && data.duplicateWarnings.size() <= 10
-        && isStr(data.limitationNote, 0, 400)
-        && data.origin in ['deterministic', 'ai_strategy', 'competitor_gap', 'manual']
-        && data.revision is int && data.revision >= 1 && data.revision <= 10000000
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isValidContentGapRecommendation(d) {
+      return d.horizon in ['30d', '60d', '90d']
+        && d.searchIntent in ['informational', 'commercial', 'transactional', 'navigational']
+        && d.contentRole in ['pillar', 'supporting', 'refresh_expansion', 'comparison']
+        && d.contentType in ['blog_post', 'how_to_guide', 'informational_article', 'listicle', 'product_comparison', 'product_review', 'buying_guide', 'pillar_content']
+        && d.priorityTier in ['Critical', 'High', 'Medium', 'Low']
+        && d.estimatedEffort in ['Low', 'Medium', 'High']
+        && d.status in ['suggested', 'accepted', 'rejected', 'scheduled', 'drafted', 'dismissed']
+        && d.origin in ['deterministic', 'ai_strategy', 'competitor_gap', 'manual']
+        && d.priorityScore is number && d.priorityScore >= 0 && d.priorityScore <= 100
+        && d.websiteName is string && d.websiteName.size() >= 1 && d.websiteName.size() <= 120
+        && d.websiteDomain is string && d.websiteDomain.size() >= 1 && d.websiteDomain.size() <= 253
+        && (d.analysisId == null || isValidId(d.analysisId))
+        && (d.clusterId == null || isValidId(d.clusterId))
+        && d.clusterName is string && d.clusterName.size() <= 180
+        && d.phaseLabel is string && d.phaseLabel.size() <= 120
+        && d.recommendedTitle is string && d.recommendedTitle.size() >= 1 && d.recommendedTitle.size() <= 300
+        && d.targetTopic is string && d.targetTopic.size() >= 1 && d.targetTopic.size() <= 240
+        && d.primaryKeyword is string && d.primaryKeyword.size() >= 1 && d.primaryKeyword.size() <= 200
+        && d.secondaryKeywords is list && d.secondaryKeywords.size() <= 15
+        && d.contentAngles is list && d.contentAngles.size() <= 10
+        && d.supportingEvidence is list && d.supportingEvidence.size() <= 15
+        && (d.suggestedPillarUrl == null || (d.suggestedPillarUrl is string && d.suggestedPillarUrl.size() <= 500))
+        && d.suggestedInternalLinks is list && d.suggestedInternalLinks.size() <= 15
+        && d.suggestedDeadline is string && d.suggestedDeadline.size() <= 32
+        && d.duplicateWarnings is list && d.duplicateWarnings.size() <= 10
+        && d.limitationNote is string && d.limitationNote.size() <= 400;
+    }
+
+    function canCreateContentGapRecommendation(d) {
+      return d.size() == 36
+        && d.ownerId == request.auth.uid && isValidId(request.auth.uid)
+        && d.revision == 1
+        && d.createdAt == request.time && d.updatedAt == request.time
+        && isValidContentGapRecommendation(d)
+        && d.recommendationKey is string && d.recommendationKey.size() >= 4 && d.recommendationKey.size() <= 300
+        && d.idempotencyKey is string && d.idempotencyKey.size() <= 128
+        && d.keys().hasOnly([
+          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'analysisId',
+          'clusterId', 'clusterName', 'recommendationKey', 'idempotencyKey',
+          'horizon', 'phaseLabel', 'recommendedTitle', 'targetTopic', 'primaryKeyword',
+          'secondaryKeywords', 'searchIntent', 'contentRole', 'contentType',
+          'contentAngles', 'priorityTier', 'priorityScore', 'supportingEvidence',
+          'suggestedPillarUrl', 'suggestedInternalLinks', 'estimatedEffort',
+          'suggestedDeadline', 'status', 'linkedArticleId', 'linkedCalendarItemId',
+          'linkedRefreshTaskId', 'duplicateWarnings', 'limitationNote', 'origin',
+          'revision', 'createdAt', 'updatedAt'
+        ])
+        && ownsWebsite(d.websiteId)
+        && (d.linkedArticleId == null || ownsArticle(d.linkedArticleId))
+        && (d.linkedCalendarItemId == null || ownsCalendarItem(d.linkedCalendarItemId))
+        && (d.linkedRefreshTaskId == null || ownsContentRefreshTask(d.linkedRefreshTaskId));
+    }
+
+    function canUpdateContentGapRecommendation(d, prev) {
+      return prev.ownerId == request.auth.uid
+        && d.revision == prev.revision + 1 && d.revision >= 1 && d.revision <= 10000000
+        && d.updatedAt == request.time
+        && d.size() == 36
+        && d.diff(prev).affectedKeys().hasOnly([
+          'websiteName', 'websiteDomain', 'analysisId', 'clusterId', 'clusterName',
+          'horizon', 'phaseLabel', 'recommendedTitle', 'targetTopic', 'primaryKeyword',
+          'secondaryKeywords', 'searchIntent', 'contentRole', 'contentType',
+          'contentAngles', 'priorityTier', 'priorityScore', 'supportingEvidence',
+          'suggestedPillarUrl', 'suggestedInternalLinks', 'estimatedEffort',
+          'suggestedDeadline', 'status', 'linkedArticleId', 'linkedCalendarItemId',
+          'linkedRefreshTaskId', 'duplicateWarnings', 'limitationNote', 'origin',
+          'revision', 'updatedAt'
+        ])
+        && isValidContentGapRecommendation(d)
+        && (d.linkedArticleId == prev.linkedArticleId || d.linkedArticleId == null || ownsArticle(d.linkedArticleId))
+        && (d.linkedCalendarItemId == prev.linkedCalendarItemId || d.linkedCalendarItemId == null || ownsCalendarItem(d.linkedCalendarItemId))
+        && (d.linkedRefreshTaskId == prev.linkedRefreshTaskId || d.linkedRefreshTaskId == null || ownsContentRefreshTask(d.linkedRefreshTaskId));
     }
 
     // -------------------------------------------------------------------------
@@ -2005,67 +2110,8 @@ service cloud.firestore {
     match /contentRefreshTasks/{taskId} {
       allow get: if isValidId(taskId) && isVerified() && existing().ownerId == request.auth.uid;
       allow list: if isVerified() && existing().ownerId == request.auth.uid;
-      allow create: if isValidId(taskId)
-        && isVerified()
-        && incoming().keys().hasAll([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'targetUrl',
-          'candidateKey', 'idempotencyKey', 'title', 'primaryKeyword', 'secondaryKeywords',
-          'status', 'signals', 'priority', 'dataQuality', 'limitations', 'originalSnapshot',
-          'proposedRefresh', 'sectionSuggestions', 'beforeSeoScore', 'afterSeoScore',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'completedAt', 'linkedCalendarItemId', 'linkedArticleId',
-          'postRefreshMetrics', 'auditTrail', 'latestRevisionNumber', 'revision',
-          'createdAt', 'updatedAt'
-        ])
-        && incoming().keys().hasOnly([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'targetUrl',
-          'candidateKey', 'idempotencyKey', 'title', 'primaryKeyword', 'secondaryKeywords',
-          'status', 'signals', 'priority', 'dataQuality', 'limitations', 'originalSnapshot',
-          'proposedRefresh', 'sectionSuggestions', 'beforeSeoScore', 'afterSeoScore',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'completedAt', 'linkedCalendarItemId', 'linkedArticleId',
-          'postRefreshMetrics', 'auditTrail', 'latestRevisionNumber', 'revision',
-          'createdAt', 'updatedAt'
-        ])
-        && isValidContentRefreshTask(incoming())
-        && incoming().revision == 1
-        && incoming().latestRevisionNumber == 1
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && ownsWebsite(incoming().websiteId)
-        && (incoming().linkedArticleId == null || ownsArticle(incoming().linkedArticleId))
-        && (incoming().linkedCalendarItemId == null || ownsCalendarItem(incoming().linkedCalendarItemId));
-      allow update: if isValidId(taskId)
-        && isVerified()
-        && isValidContentRefreshTask(incoming())
-        && existing().ownerId == request.auth.uid
-        && incoming().ownerId == existing().ownerId
-        && incoming().websiteId == existing().websiteId
-        && incoming().targetUrl == existing().targetUrl
-        && incoming().candidateKey == existing().candidateKey
-        && incoming().idempotencyKey == existing().idempotencyKey
-        && incoming().originalSnapshot == existing().originalSnapshot
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().revision == existing().revision + 1
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'websiteName', 'websiteDomain', 'title', 'primaryKeyword', 'secondaryKeywords',
-          'status', 'signals', 'priority', 'dataQuality', 'limitations',
-          'proposedRefresh', 'sectionSuggestions', 'beforeSeoScore', 'afterSeoScore',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'completedAt', 'linkedCalendarItemId', 'linkedArticleId',
-          'postRefreshMetrics', 'auditTrail', 'latestRevisionNumber', 'revision', 'updatedAt'
-        ])
-        && (
-          incoming().linkedArticleId == existing().linkedArticleId ||
-          incoming().linkedArticleId == null ||
-          ownsArticle(incoming().linkedArticleId)
-        )
-        && (
-          incoming().linkedCalendarItemId == existing().linkedCalendarItemId ||
-          incoming().linkedCalendarItemId == null ||
-          ownsCalendarItem(incoming().linkedCalendarItemId)
-        );
+      allow create: if isValidId(taskId) && isVerified() && canCreateContentRefreshTask(request.resource.data);
+      allow update: if isValidId(taskId) && isVerified() && canUpdateContentRefreshTask(request.resource.data, resource.data);
       allow delete: if isValidId(taskId) && isVerified() && existing().ownerId == request.auth.uid;
     }
 
@@ -2137,68 +2183,8 @@ service cloud.firestore {
     match /internalLinkRecommendations/{recId} {
       allow get: if isValidId(recId) && isVerified() && existing().ownerId == request.auth.uid;
       allow list: if isVerified() && existing().ownerId == request.auth.uid;
-      allow create: if isValidId(recId)
-        && isVerified()
-        && incoming().keys().hasAll([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'graphId', 'pairKey',
-          'idempotencyKey', 'sourceUrl', 'sourceTitle', 'sourceArticleId',
-          'sourceWpEntityId', 'sourceWpRemoteId', 'sourceWpEntityType',
-          'destinationUrl', 'destinationTitle', 'destinationVerifiedInCatalog',
-          'anchorText', 'originalAnchorText', 'suggestedPlacement', 'contextSnippet',
-          'topicalRelevanceReason', 'priorityTier', 'opportunityScore',
-          'opportunityBreakdown', 'evidence', 'limitations', 'status',
-          'originalContentSnapshot', 'proposedContentMarkdown', 'proposedContentHtml',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'preparedAt', 'isAppliedOnLiveSite',
-          'liveVerificationNote', 'modelUsed', 'auditTrail', 'latestRevisionNumber',
-          'revision', 'createdAt', 'updatedAt'
-        ])
-        && incoming().keys().hasOnly([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'graphId', 'pairKey',
-          'idempotencyKey', 'sourceUrl', 'sourceTitle', 'sourceArticleId',
-          'sourceWpEntityId', 'sourceWpRemoteId', 'sourceWpEntityType',
-          'destinationUrl', 'destinationTitle', 'destinationVerifiedInCatalog',
-          'anchorText', 'originalAnchorText', 'suggestedPlacement', 'contextSnippet',
-          'topicalRelevanceReason', 'priorityTier', 'opportunityScore',
-          'opportunityBreakdown', 'evidence', 'limitations', 'status',
-          'originalContentSnapshot', 'proposedContentMarkdown', 'proposedContentHtml',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'preparedAt', 'isAppliedOnLiveSite',
-          'liveVerificationNote', 'modelUsed', 'auditTrail', 'latestRevisionNumber',
-          'revision', 'createdAt', 'updatedAt'
-        ])
-        && isValidInternalLinkRecommendation(incoming())
-        && incoming().revision == 1
-        && incoming().latestRevisionNumber == 1
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && ownsWebsite(incoming().websiteId)
-        && (incoming().sourceArticleId == null || ownsArticle(incoming().sourceArticleId));
-      allow update: if isValidId(recId)
-        && isVerified()
-        && isValidInternalLinkRecommendation(incoming())
-        && existing().ownerId == request.auth.uid
-        && incoming().ownerId == existing().ownerId
-        && incoming().websiteId == existing().websiteId
-        && incoming().sourceUrl == existing().sourceUrl
-        && incoming().pairKey == existing().pairKey
-        && incoming().idempotencyKey == existing().idempotencyKey
-        && incoming().originalContentSnapshot == existing().originalContentSnapshot
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().revision == existing().revision + 1
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'websiteName', 'websiteDomain', 'graphId', 'sourceTitle',
-          'destinationUrl', 'destinationTitle', 'destinationVerifiedInCatalog',
-          'anchorText', 'suggestedPlacement', 'contextSnippet',
-          'topicalRelevanceReason', 'priorityTier', 'opportunityScore',
-          'opportunityBreakdown', 'evidence', 'limitations', 'status',
-          'proposedContentMarkdown', 'proposedContentHtml',
-          'humanApproved', 'approvedByUid', 'approvedByEmail', 'approvedAt',
-          'approvedContentHash', 'preparedAt', 'isAppliedOnLiveSite',
-          'liveVerificationNote', 'modelUsed', 'auditTrail', 'latestRevisionNumber',
-          'revision', 'updatedAt'
-        ]);
+      allow create: if isValidId(recId) && isVerified() && canCreateInternalLinkRecommendation(request.resource.data);
+      allow update: if isValidId(recId) && isVerified() && canUpdateInternalLinkRecommendation(request.resource.data, resource.data);
       allow delete: if isValidId(recId) && isVerified() && existing().ownerId == request.auth.uid;
     }
 
@@ -2319,73 +2305,8 @@ service cloud.firestore {
     match /contentGapRecommendations/{recId} {
       allow get: if isValidId(recId) && isVerified() && existing().ownerId == request.auth.uid;
       allow list: if isVerified() && existing().ownerId == request.auth.uid;
-      allow create: if isValidId(recId)
-        && isVerified()
-        && incoming().keys().hasAll([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'analysisId',
-          'clusterId', 'clusterName', 'recommendationKey', 'idempotencyKey',
-          'horizon', 'phaseLabel', 'recommendedTitle', 'targetTopic', 'primaryKeyword',
-          'secondaryKeywords', 'searchIntent', 'contentRole', 'contentType',
-          'contentAngles', 'priorityTier', 'priorityScore', 'supportingEvidence',
-          'suggestedPillarUrl', 'suggestedInternalLinks', 'estimatedEffort',
-          'suggestedDeadline', 'status', 'linkedArticleId', 'linkedCalendarItemId',
-          'linkedRefreshTaskId', 'duplicateWarnings', 'limitationNote', 'origin',
-          'revision', 'createdAt', 'updatedAt'
-        ])
-        && incoming().keys().hasOnly([
-          'ownerId', 'websiteId', 'websiteName', 'websiteDomain', 'analysisId',
-          'clusterId', 'clusterName', 'recommendationKey', 'idempotencyKey',
-          'horizon', 'phaseLabel', 'recommendedTitle', 'targetTopic', 'primaryKeyword',
-          'secondaryKeywords', 'searchIntent', 'contentRole', 'contentType',
-          'contentAngles', 'priorityTier', 'priorityScore', 'supportingEvidence',
-          'suggestedPillarUrl', 'suggestedInternalLinks', 'estimatedEffort',
-          'suggestedDeadline', 'status', 'linkedArticleId', 'linkedCalendarItemId',
-          'linkedRefreshTaskId', 'duplicateWarnings', 'limitationNote', 'origin',
-          'revision', 'createdAt', 'updatedAt'
-        ])
-        && isValidContentGapRecommendation(incoming())
-        && incoming().revision == 1
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && ownsWebsite(incoming().websiteId)
-        && (incoming().linkedArticleId == null || ownsArticle(incoming().linkedArticleId))
-        && (incoming().linkedCalendarItemId == null || ownsCalendarItem(incoming().linkedCalendarItemId))
-        && (incoming().linkedRefreshTaskId == null || ownsContentRefreshTask(incoming().linkedRefreshTaskId));
-      allow update: if isValidId(recId)
-        && isVerified()
-        && isValidContentGapRecommendation(incoming())
-        && existing().ownerId == request.auth.uid
-        && incoming().ownerId == existing().ownerId
-        && incoming().websiteId == existing().websiteId
-        && incoming().recommendationKey == existing().recommendationKey
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().revision == existing().revision + 1
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'websiteName', 'websiteDomain', 'analysisId', 'clusterId', 'clusterName',
-          'horizon', 'phaseLabel', 'recommendedTitle', 'targetTopic', 'primaryKeyword',
-          'secondaryKeywords', 'searchIntent', 'contentRole', 'contentType',
-          'contentAngles', 'priorityTier', 'priorityScore', 'supportingEvidence',
-          'suggestedPillarUrl', 'suggestedInternalLinks', 'estimatedEffort',
-          'suggestedDeadline', 'status', 'linkedArticleId', 'linkedCalendarItemId',
-          'linkedRefreshTaskId', 'duplicateWarnings', 'limitationNote', 'origin',
-          'revision', 'updatedAt'
-        ])
-        && (
-          incoming().linkedArticleId == existing().linkedArticleId ||
-          incoming().linkedArticleId == null ||
-          ownsArticle(incoming().linkedArticleId)
-        )
-        && (
-          incoming().linkedCalendarItemId == existing().linkedCalendarItemId ||
-          incoming().linkedCalendarItemId == null ||
-          ownsCalendarItem(incoming().linkedCalendarItemId)
-        )
-        && (
-          incoming().linkedRefreshTaskId == existing().linkedRefreshTaskId ||
-          incoming().linkedRefreshTaskId == null ||
-          ownsContentRefreshTask(incoming().linkedRefreshTaskId)
-        );
+      allow create: if isValidId(recId) && isVerified() && canCreateContentGapRecommendation(request.resource.data);
+      allow update: if isValidId(recId) && isVerified() && canUpdateContentGapRecommendation(request.resource.data, resource.data);
       allow delete: if isValidId(recId) && isVerified() && existing().ownerId == request.auth.uid;
     }
   }

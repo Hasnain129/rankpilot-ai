@@ -256,6 +256,98 @@ function WorkspaceApp() {
     }
   }, [selectedWebsiteId, data.websites, data.loading]);
 
+  const handleArticleSyncedFromWriter = useCallback(
+    async (
+      article: SeoArticle,
+      calendarItemId?: string,
+      syncedCalendarItems?: ContentCalendarItem[]
+    ) => {
+      articleData.upsertLocalArticle(article);
+      contentManagementData.upsertLocalArticle(article);
+
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+        if (!calendarItemId || syncedCalendarItems.some((item) => item.id === calendarItemId)) {
+          return;
+        }
+      }
+
+      if (!calendarItemId) return;
+
+      try {
+        const existingCal = calendarData.items.find((c) => c.id === calendarItemId);
+        const resp = await apiFetch<{ item: ContentCalendarItem }>(
+          `/api/calendar/${encodeURIComponent(calendarItemId)}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              linkedArticleId: article.id,
+              syncStatusFromArticle: true,
+              ...(existingCal?.revision !== undefined ? { expectedRevision: existingCal.revision } : {}),
+              ...(existingCal?.updateTime ? { expectedUpdateTime: existingCal.updateTime } : {}),
+            }),
+          }
+        );
+        if (resp.item) {
+          calendarData.upsertLocalItem(resp.item);
+          contentManagementData.upsertLocalCalendarItems([resp.item]);
+        }
+      } catch (err) {
+        toast({
+          title: 'Article saved, calendar sync pending',
+          description:
+            err instanceof Error
+              ? err.message
+              : 'Could not update linked calendar item automatically.',
+          variant: 'info',
+        });
+      }
+    },
+    [articleData, calendarData, contentManagementData, toast]
+  );
+
+  const handleArticleDeletedFromWriter = useCallback(
+    (articleId: string, syncedCalendarItems?: ContentCalendarItem[]) => {
+      articleData.removeLocalArticle(articleId);
+      contentManagementData.removeLocalArticle(articleId);
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+      }
+    },
+    [articleData, calendarData, contentManagementData]
+  );
+
+  const handleArticleSyncedFromContentManagement = useCallback(
+    (article: SeoArticle, syncedCalendarItems?: ContentCalendarItem[]) => {
+      articleData.upsertLocalArticle(article);
+      contentManagementData.upsertLocalArticle(article);
+      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
+        for (const item of syncedCalendarItems) {
+          calendarData.upsertLocalItem(item);
+        }
+        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
+      }
+    },
+    [articleData, calendarData, contentManagementData]
+  );
+
+  const handleOpenExistingArticleInWriter = useCallback((article: SeoArticle) => {
+    setArticlePrefill({
+      keyword: article.primaryKeyword,
+      topic: article.title,
+      websiteId: article.websiteId,
+      existingArticleId: article.id,
+      ...(article.sourceCalendarItemId ? { calendarItemId: article.sourceCalendarItemId } : {}),
+    });
+    setActiveSection('article-writer');
+  }, []);
+
   // Public homepage renders immediately without blocking on auth loading
   if (route === '/' && !(authReady && authRedirectError)) {
     return <LandingPageView isAuthenticated={Boolean(user)} onNavigate={navigate} />;
@@ -374,98 +466,6 @@ function WorkspaceApp() {
     });
     setActiveSection('article-writer');
   };
-
-  const handleArticleSyncedFromWriter = useCallback(
-    async (
-      article: SeoArticle,
-      calendarItemId?: string,
-      syncedCalendarItems?: ContentCalendarItem[]
-    ) => {
-      articleData.upsertLocalArticle(article);
-      contentManagementData.upsertLocalArticle(article);
-
-      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
-        for (const item of syncedCalendarItems) {
-          calendarData.upsertLocalItem(item);
-        }
-        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
-        if (!calendarItemId || syncedCalendarItems.some((item) => item.id === calendarItemId)) {
-          return;
-        }
-      }
-
-      if (!calendarItemId) return;
-
-      try {
-        const existingCal = calendarData.items.find((c) => c.id === calendarItemId);
-        const resp = await apiFetch<{ item: ContentCalendarItem }>(
-          `/api/calendar/${encodeURIComponent(calendarItemId)}`,
-          {
-            method: 'PUT',
-            body: JSON.stringify({
-              linkedArticleId: article.id,
-              syncStatusFromArticle: true,
-              ...(existingCal?.revision !== undefined ? { expectedRevision: existingCal.revision } : {}),
-              ...(existingCal?.updateTime ? { expectedUpdateTime: existingCal.updateTime } : {}),
-            }),
-          }
-        );
-        if (resp.item) {
-          calendarData.upsertLocalItem(resp.item);
-          contentManagementData.upsertLocalCalendarItems([resp.item]);
-        }
-      } catch (err) {
-        toast({
-          title: 'Article saved, calendar sync pending',
-          description:
-            err instanceof Error
-              ? err.message
-              : 'Could not update linked calendar item automatically.',
-          variant: 'info',
-        });
-      }
-    },
-    [articleData, calendarData, contentManagementData, toast]
-  );
-
-  const handleArticleDeletedFromWriter = useCallback(
-    (articleId: string, syncedCalendarItems?: ContentCalendarItem[]) => {
-      articleData.removeLocalArticle(articleId);
-      contentManagementData.removeLocalArticle(articleId);
-      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
-        for (const item of syncedCalendarItems) {
-          calendarData.upsertLocalItem(item);
-        }
-        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
-      }
-    },
-    [articleData, calendarData, contentManagementData]
-  );
-
-  const handleArticleSyncedFromContentManagement = useCallback(
-    (article: SeoArticle, syncedCalendarItems?: ContentCalendarItem[]) => {
-      articleData.upsertLocalArticle(article);
-      contentManagementData.upsertLocalArticle(article);
-      if (syncedCalendarItems && syncedCalendarItems.length > 0) {
-        for (const item of syncedCalendarItems) {
-          calendarData.upsertLocalItem(item);
-        }
-        contentManagementData.upsertLocalCalendarItems(syncedCalendarItems);
-      }
-    },
-    [articleData, calendarData, contentManagementData]
-  );
-
-  const handleOpenExistingArticleInWriter = useCallback((article: SeoArticle) => {
-    setArticlePrefill({
-      keyword: article.primaryKeyword,
-      topic: article.title,
-      websiteId: article.websiteId,
-      existingArticleId: article.id,
-      ...(article.sourceCalendarItemId ? { calendarItemId: article.sourceCalendarItemId } : {}),
-    });
-    setActiveSection('article-writer');
-  }, []);
 
   const handleOptimizeUrlFromGsc = (url: string, websiteId: string, query?: string) => {
     setSelectedWebsiteId(websiteId);

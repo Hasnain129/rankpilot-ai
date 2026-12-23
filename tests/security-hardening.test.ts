@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DOM_LIMITS,
+  DomComplexityError,
   HTML_PARSE_MAX_BYTES,
   InvalidResponseBodyError,
   RESPONSE_LIMITS,
@@ -9,7 +11,13 @@ import {
   loadSafeHtml,
   readResponseTextWithLimit,
 } from '../server/safeHtml.ts';
-import { isPrivateIp, validatePublicHttpUrl } from '../server/crawler.ts';
+import {
+  createPinnedPublicLookup,
+  isPrivateIp,
+  safePublicFetchWithTrace,
+  validatePublicHttpUrl,
+} from '../server/crawler.ts';
+import { verifyWordPressConnection } from '../server/wordpress.ts';
 import { stripHtmlToText } from '../server/app.ts';
 import { assertIsolatedEmulatorEnv } from '../scripts/emulatorGuard.ts';
 
@@ -439,4 +447,315 @@ describe('Phase 4.3.1 Bounded External Response Reader & Safe HTML Parser', () =
     assert.equal(textCalled, false);
   });
 });
+
+describe('Post-Phase-4.5 SSRF/DNS Pinning, WordPress Credential Guards, DOM Caps & Linear Text Stripping', () => {
+  it('blocks restricted IPv4, IPv6, IPv4-mapped IPv6, NAT64, Teredo, 6to4, and zone-ID addresses', () => {
+    const blockedIps = [
+      // IPv4 restricted / special-purpose
+      '0.0.0.0',
+      '10.255.255.1',
+      '100.64.0.1',
+      '100.127.255.254',
+      '127.0.0.1',
+      '127.255.255.254',
+      '169.254.169.254',
+      '172.16.0.1',
+      '172.31.255.254',
+      '192.0.0.1',
+      '192.0.2.1',
+      '192.168.0.1',
+      '198.18.0.1',
+      '198.51.100.1',
+      '203.0.113.1',
+      '224.0.0.1',
+      '240.0.0.1',
+      '255.255.255.255',
+      // IPv6 restricted / embedded IPv4
+      '::',
+      '::1',
+      'fc00::1',
+      'fd12:3456:789a::1',
+      'fe80::1',
+      'fe80::1%eth0',
+      'fec0::1',
+      'ff02::1',
+      '2001:db8::1',
+      '2001::1',
+      '2001:2::1',
+      '2001:3::1',
+      '2001:4:112::1',
+      '2001:10::1',
+      '2001:20::1',
+      '2001:30::1',
+      '2001:1ff::1',
+      '2002:7f00:1::',
+      '2620:4f:8000::1',
+      '3fff::1',
+      '3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff',
+      '4000::1',
+      '5f00::1',
+      '6000::1',
+      '8000::1',
+      '100::1',
+      '64:ff9b::127.0.0.1',
+      '64:ff9b:1::1',
+      '::ffff:127.0.0.1',
+      '::ffff:7f00:1',
+      '::ffff:93.184.216.34',
+      '0:0:0:0:0:ffff:169.254.169.254',
+      '::127.0.0.1',
+      'not-an-ip',
+    ];
+    for (const ip of blockedIps) {
+      assert.equal(isPrivateIp(ip), true, `expected ${ip} to be blocked`);
+    }
+
+    for (const publicIp of [
+      '93.184.216.34',
+      '1.1.1.1',
+      '8.8.8.8',
+      '2001:200::1',
+      '2001:4860:4860::8888',
+      '2606:2800:220:1:248:1893:25c8:1946',
+      '2606:4700:4700::1111',
+      '2a00:1450:4001:80b::200e',
+      '3fff:1000::1',
+    ]) {
+      assert.equal(isPrivateIp(publicIp), false, `expected ${publicIp} to be allowed`);
+    }
+  });
+
+  it('rejects embedded URL credentials and fails closed on DNS errors, empty results, and restricted resolutions', async () => {
+    await assert.rejects(
+      () => validatePublicHttpUrl('https://user:pass@example.com/secret'),
+      /embedded credentials/i
+    );
+    await assert.rejects(
+      () => validatePublicHttpUrl('https://user@example.com/secret'),
+      /embedded credentials/i
+    );
+
+    const dnsErr = Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
+    await assert.rejects(() =>
+      validatePublicHttpUrl('https://public-site.test/', {
+        lookupFn: async () => {
+          throw dnsErr;
+        },
+      })
+    );
+    await assert.rejects(() =>
+      validatePublicHttpUrl('https://public-site.test/', {
+        lookupFn: async () => [],
+      })
+    );
+    await assert.rejects(() =>
+      validatePublicHttpUrl('https://public-site.test/', {
+        lookupFn: async () => [
+          { address: '93.184.216.34', family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+      })
+    );
+
+    const valid = await validatePublicHttpUrl('https://public-site.test/path', {
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    assert.equal(valid.hostname, 'public-site.test');
+  });
+
+  it('prevents DNS rebinding in createPinnedPublicLookup by re-validating at socket connect time', async () => {
+    let callCount = 0;
+    const invokeLookup = (
+      lookup: ReturnType<typeof createPinnedPublicLookup>,
+      host: string,
+      all = false
+    ) =>
+      new Promise<{ address: string | Array<{ address: string; family: number }>; family?: number }>(
+        (resolve, reject) => {
+          lookup(host, { all }, (err, address, family) => {
+            if (err) reject(err);
+            else resolve({ address, family });
+          });
+        }
+      );
+
+    const lookup = createPinnedPublicLookup(async () => {
+      callCount += 1;
+      if (callCount === 1) return [{ address: '93.184.216.34', family: 4 }];
+      if (callCount === 2) return [{ address: '127.0.0.1', family: 4 }];
+      if (callCount === 3) return [{ address: '169.254.169.254', family: 4 }];
+      return [];
+    });
+
+    const first = await invokeLookup(lookup, 'rebind.test', false);
+    assert.equal(first.address, '93.184.216.34');
+    assert.equal(first.family, 4);
+
+    await assert.rejects(() => invokeLookup(lookup, 'rebind.test', false));
+    await assert.rejects(() => invokeLookup(lookup, 'rebind.test', true));
+    await assert.rejects(() => invokeLookup(lookup, 'rebind.test', false));
+  });
+
+  it('requires HTTPS for credentialed requests and rejects cross-origin redirects carrying credentials or mutation payloads', async () => {
+    const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+
+    // verifyWordPressConnection must reject plain HTTP
+    await assert.rejects(
+      () =>
+        verifyWordPressConnection({
+          siteUrl: 'http://shop.example.org',
+          secrets: {
+            wpUsername: 'admin',
+            wpAppPassword: 'app-password',
+            wcConsumerKey: '',
+            wcConsumerSecret: '',
+          },
+        }),
+      /HTTPS is required/i
+    );
+
+    // safePublicFetchWithTrace rejects HTTP when Authorization header is present
+    await assert.rejects(
+      () =>
+        safePublicFetchWithTrace(
+          new URL('http://shop.example.org/wp-json'),
+          { headers: { Authorization: 'Basic abc' } },
+          2,
+          {
+            lookupFn: publicLookup,
+            fetchFn: async () => new Response('nope', { status: 200 }),
+          }
+        ),
+      /HTTPS is required/i
+    );
+
+    // Reject cross-origin redirect with Authorization / Cookie / POST body
+    const blockedRedirectInits: Array<Omit<RequestInit, 'redirect'>> = [
+      { method: 'GET', headers: { Authorization: 'Bearer secret' } },
+      { method: 'GET', headers: { Cookie: 'session=secret' } },
+      { method: 'POST', body: JSON.stringify({ title: 'mutation' }) },
+    ];
+    for (const init of blockedRedirectInits) {
+      let hops = 0;
+      await assert.rejects(
+        () =>
+          safePublicFetchWithTrace(new URL('https://origin-a.test/start'), init, 3, {
+            lookupFn: publicLookup,
+            fetchFn: async () => {
+              hops += 1;
+              return new Response('', {
+                status: 302,
+                headers: { location: 'https://origin-b.test/leak' },
+              });
+            },
+          }),
+        /cross-origin redirect/i
+      );
+      assert.equal(hops, 1, 'should not follow forbidden cross-origin redirect');
+    }
+
+    // Same-origin HTTPS redirect with Authorization is allowed
+    const seenSameOrigin: string[] = [];
+    const sameOriginResult = await safePublicFetchWithTrace(
+      new URL('https://origin-a.test/start'),
+      { method: 'GET', headers: { Authorization: 'Bearer ok' } },
+      3,
+      {
+        lookupFn: publicLookup,
+        fetchFn: async (input) => {
+          const u = String(input);
+          seenSameOrigin.push(u);
+          if (seenSameOrigin.length === 1) {
+            return new Response('', {
+              status: 302,
+              headers: { location: 'https://origin-a.test/final' },
+            });
+          }
+          return new Response('ok', { status: 200 });
+        },
+      }
+    );
+    assert.equal(sameOriginResult.res.status, 200);
+    assert.deepEqual(seenSameOrigin, [
+      'https://origin-a.test/start',
+      'https://origin-a.test/final',
+    ]);
+
+    // Public uncredentialed GET cross-origin redirect is allowed
+    const seenPublic: string[] = [];
+    const publicRedirectResult = await safePublicFetchWithTrace(
+      new URL('https://origin-a.test/public'),
+      { method: 'GET' },
+      3,
+      {
+        lookupFn: publicLookup,
+        fetchFn: async (input) => {
+          const u = String(input);
+          seenPublic.push(u);
+          if (seenPublic.length === 1) {
+            return new Response('', {
+              status: 301,
+              headers: { location: 'https://origin-b.test/dest' },
+            });
+          }
+          return new Response('public ok', { status: 200 });
+        },
+      }
+    );
+    assert.equal(publicRedirectResult.res.status, 200);
+    assert.deepEqual(seenPublic, [
+      'https://origin-a.test/public',
+      'https://origin-b.test/dest',
+    ]);
+  });
+
+  it('enforces iterative DOM complexity caps for depth, HTML node count, and XML node count', () => {
+    const tooDeepHtml = `${'<div>'.repeat(DOM_LIMITS.maxDepth + 10)}x${'</div>'.repeat(DOM_LIMITS.maxDepth + 10)}`;
+    assert.throws(
+      () => loadSafeHtml(tooDeepHtml, { label: 'deep html' }),
+      (err: unknown) =>
+        err instanceof DomComplexityError &&
+        err.code === 'DOM_TOO_COMPLEX' &&
+        err.status === 413 &&
+        err.reason === 'max_depth'
+    );
+
+    const tooManyHtmlNodes = `<div>${'<span></span>'.repeat(DOM_LIMITS.maxHtmlNodes + 10)}</div>`;
+    assert.throws(
+      () => loadSafeHtml(tooManyHtmlNodes, { label: 'wide html' }),
+      (err: unknown) =>
+        err instanceof DomComplexityError &&
+        err.code === 'DOM_TOO_COMPLEX' &&
+        err.status === 413 &&
+        err.reason === 'max_nodes'
+    );
+
+    const tooManyXmlNodes = `<root>${'<u/>'.repeat(DOM_LIMITS.maxXmlNodes + 10)}</root>`;
+    assert.throws(
+      () =>
+        loadSafeHtml(tooManyXmlNodes, {
+          xmlMode: true,
+          maxBytes: 2_000_000,
+          label: 'wide xml',
+        }),
+      (err: unknown) =>
+        err instanceof DomComplexityError &&
+        err.code === 'DOM_TOO_COMPLEX' &&
+        err.status === 413 &&
+        err.reason === 'max_nodes'
+    );
+  });
+
+  it('strips deeply nested and unclosed angle brackets linearly without backtracking hangs', () => {
+    const t0 = Date.now();
+    const deepNested = `${'<div>'.repeat(100)}safe text${'</div>'.repeat(100)}`;
+    assert.equal(stripHtmlToText(deepNested, 100), 'safe text');
+
+    const unclosed = `${'<'.repeat(10_000)}visible`;
+    const result = stripHtmlToText(unclosed, 100);
+    assert.equal(typeof result, 'string');
+    assert.ok(Date.now() - t0 < 1000, 'stripHtmlToText must complete linearly on adversarial markup');
+  });
+});
+
 

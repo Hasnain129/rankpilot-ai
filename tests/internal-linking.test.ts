@@ -9,6 +9,7 @@ import path from 'node:path';
 import type { GoogleGenAI } from '@google/genai';
 import { createApp } from '../server/app.ts';
 import { buildCopilotWorkspaceContext } from '../server/copilot.ts';
+import { validatePublicHttpUrl } from '../server/crawler.ts';
 import { FirestoreRestError, getFirebaseConfig } from '../server/firebaseAuth.ts';
 import {
   buildBoundedLinkGraphSummary,
@@ -709,6 +710,14 @@ describe('Phase 3.2 Backend Endpoints, Security Rules, Grounding & Fail-Closed L
       return realFetch(input, init);
     }) as typeof fetch;
 
+    const fixtureValidatePublicHttpUrl = async (rawUrl: string): Promise<URL> => {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:' && parsed.hostname === 'alpha.example.com') {
+        return parsed;
+      }
+      return validatePublicHttpUrl(rawUrl);
+    };
+
     const app1 = createApp({
       wpLivePublishingEnabled: false,
       internalLinkingDeps: {
@@ -719,6 +728,7 @@ describe('Phase 3.2 Backend Endpoints, Security Rules, Grounding & Fail-Closed L
         fsUpdateDoc: store.fsUpdateDoc,
         fsQueryByOwnerPaginated: store.fsQueryByOwnerPaginated,
         extractSiteLinkGraphFn: mockCrawlFn,
+        validatePublicHttpUrlFn: fixtureValidatePublicHttpUrl,
         endpointDeadlineMs: 10_000,
       },
     });
@@ -732,6 +742,7 @@ describe('Phase 3.2 Backend Endpoints, Security Rules, Grounding & Fail-Closed L
         fsUpdateDoc: store.fsUpdateDoc,
         fsQueryByOwnerPaginated: store.fsQueryByOwnerPaginated,
         extractSiteLinkGraphFn: mockCrawlFn,
+        validatePublicHttpUrlFn: fixtureValidatePublicHttpUrl,
         endpointDeadlineMs: 10_000,
       },
     });

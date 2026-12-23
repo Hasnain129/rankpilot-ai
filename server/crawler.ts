@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
+import type { LookupAddress } from 'node:dns';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { CheerioAPI } from 'cheerio/slim';
+import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
 import {
   RESPONSE_LIMITS,
   loadSafeHtml,
@@ -97,33 +99,260 @@ export interface SiteCrawlResult {
   summary: string;
 }
 
-export function isPrivateIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
-    const parts = ip.split('.').map(Number);
-    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
-    if (parts[0] === 169 && parts[1] === 254) return true;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
-    if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
-    return false;
-  }
-  const lower = ip.toLowerCase();
+export type DnsLookupAllFn = (host: string) => Promise<LookupAddress[]>;
+
+export interface ValidatePublicUrlOptions {
+  requireHttps?: boolean;
+  lookupFn?: DnsLookupAllFn;
+}
+
+export interface SafePublicFetchOptions {
+  requireHttps?: boolean;
+  lookupFn?: DnsLookupAllFn;
+  fetchFn?: typeof fetch;
+  dispatcher?: Dispatcher;
+}
+
+function isRestrictedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
   if (
-    lower === '::1' ||
-    lower === '::' ||
-    lower.startsWith('fe80:') ||
-    lower.startsWith('fc') ||
-    lower.startsWith('fd')
+    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
+    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
   ) {
     return true;
   }
-  if (lower.startsWith('::ffff:')) {
-    return isPrivateIp(lower.slice(7));
-  }
+  if (a === 0 || a === 10 || a === 127) return true; // "this", RFC1918, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay anycast (deprecated)
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast (224-239), reserved (240-255), broadcast
   return false;
 }
 
-export async function validatePublicHttpUrl(inputUrl: string): Promise<URL> {
+function parseIpv6Hextets(rawIp: string): number[] | null {
+  let addr = rawIp.trim().toLowerCase();
+  if (!addr || addr.includes('%')) return null;
+
+  // Handle dotted-quad IPv4 suffix (e.g., ::ffff:127.0.0.1)
+  const lastColon = addr.lastIndexOf(':');
+  let tail: number[] = [];
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const ipv4Part = addr.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    tail = [((octets[0] << 8) | octets[1]) >>> 0, ((octets[2] << 8) | octets[3]) >>> 0];
+    addr = addr.slice(0, lastColon);
+    if (addr.endsWith(':')) addr += ':';
+    else if (!addr.includes('::')) addr += ':';
+  }
+
+  const parts = addr.split('::');
+  if (parts.length > 2) return null;
+
+  const parseGroup = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const tokens = segment.split(':').filter((t) => t.length > 0);
+    const out: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      out.push(parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  const left = parseGroup(parts[0]);
+  if (!left) return null;
+
+  if (parts.length === 1) {
+    const full = [...left, ...tail];
+    return full.length === 8 ? full : null;
+  }
+
+  const right = parseGroup(parts[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length + tail.length);
+  if (missing < 0) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right, ...tail];
+}
+
+function matchesIpv6Cidr(
+  hextets: number[],
+  prefix: readonly [number, number, number, number, number, number, number, number],
+  prefixBits: number
+): boolean {
+  const fullHextets = Math.floor(prefixBits / 16);
+  for (let i = 0; i < fullHextets; i++) {
+    if (hextets[i] !== prefix[i]) return false;
+  }
+  const remBits = prefixBits % 16;
+  if (remBits === 0) return true;
+  const mask = (0xffff << (16 - remBits)) & 0xffff;
+  return (hextets[fullHextets] & mask) === (prefix[fullHextets] & mask);
+}
+
+/**
+ * Conservative IPv6 non-global / special-purpose CIDR exclusions within 2000::/3
+ * (IANA IPv6 Special-Purpose Address Registry: RFC 6890, RFC 3056, RFC 3849,
+ * RFC 5180, RFC 7526, RFC 7534, RFC 9637).
+ */
+const RESTRICTED_GLOBAL_IPV6_CIDRS: ReadonlyArray<{
+  label: string;
+  prefix: readonly [number, number, number, number, number, number, number, number];
+  bits: number;
+}> = [
+  // IETF Protocol Assignments (includes 2001::/32 Teredo, 2001:2::/48 Benchmarking,
+  // 2001:3::/32 AMT, 2001:4:112::/48 AS112-v6, 2001:10::/28 ORCHID, 2001:20::/28 ORCHIDv2, 2001:30::/28 DRID)
+  { label: '2001::/23', prefix: [0x2001, 0x0000, 0, 0, 0, 0, 0, 0], bits: 23 },
+  // Documentation prefix (RFC 3849)
+  { label: '2001:db8::/32', prefix: [0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], bits: 32 },
+  // 6to4 transition prefix (RFC 3056 / deprecated relay RFC 7526)
+  { label: '2002::/16', prefix: [0x2002, 0x0000, 0, 0, 0, 0, 0, 0], bits: 16 },
+  // Direct Delegation AS112 Service (RFC 7534)
+  { label: '2620:4f:8000::/48', prefix: [0x2620, 0x004f, 0x8000, 0, 0, 0, 0, 0], bits: 48 },
+  // Documentation prefix (RFC 9637)
+  { label: '3fff::/20', prefix: [0x3fff, 0x0000, 0, 0, 0, 0, 0, 0], bits: 20 },
+];
+
+export function isPrivateIp(ip: string): boolean {
+  const cleaned = String(ip || '').trim().replace(/^\[|\]$/g, '');
+  if (!cleaned || cleaned.includes('%')) return true;
+
+  if (net.isIPv4(cleaned)) {
+    const [a, b, c, d] = cleaned.split('.').map(Number);
+    return isRestrictedIpv4Octets(a, b, c, d);
+  }
+
+  if (!net.isIPv6(cleaned)) {
+    return true; // Fail closed on unparseable IP strings
+  }
+
+  const h = parseIpv6Hextets(cleaned);
+  if (!h) return true;
+
+  // Conservative public IPv6 policy: ONLY allow IANA Global Unicast (2000::/3).
+  // Automatically rejects ::, ::1, ::/96, ::ffff:0:0/96, 64:ff9b::/96, 64:ff9b:1::/48,
+  // 100::/64, 4000::/2, 5f00::/16, fc00::/7, fe80::/10, fec0::/10, ff00::/8, etc.
+  if (!matchesIpv6Cidr(h, [0x2000, 0, 0, 0, 0, 0, 0, 0], 3)) {
+    return true;
+  }
+
+  for (const cidr of RESTRICTED_GLOBAL_IPV6_CIDRS) {
+    if (matchesIpv6Cidr(h, cidr.prefix, cidr.bits)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+const defaultDnsLookupAll: DnsLookupAllFn = (host: string) =>
+  dns.lookup(host, { all: true, verbatim: true });
+
+function isForbiddenHostname(host: string): boolean {
+  const normalized = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!normalized || normalized.includes('%')) return true;
+  return (
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized === '0.0.0.0' ||
+    normalized === '::1' ||
+    normalized.endsWith('.local') ||
+    normalized.endsWith('.internal') ||
+    normalized.endsWith('.arpa')
+  );
+}
+
+/**
+ * Resolves a hostname and verifies every returned address is globally routable.
+ * Fails closed on DNS errors, empty results, or any restricted address.
+ */
+async function resolveAndValidatePublicAddresses(
+  hostname: string,
+  lookupFn: DnsLookupAllFn = defaultDnsLookupAll
+): Promise<LookupAddress[]> {
+  const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!normalized || isForbiddenHostname(normalized)) {
+    throw new Error('Private or loopback network URLs cannot be crawled.');
+  }
+
+  if (net.isIP(normalized)) {
+    if (isPrivateIp(normalized)) {
+      throw new Error('Private or loopback network URLs cannot be crawled.');
+    }
+    return [{ address: normalized, family: net.isIP(normalized) }];
+  }
+
+  let resolved: LookupAddress[];
+  try {
+    resolved = await lookupFn(normalized);
+  } catch {
+    throw new Error('Target domain DNS resolution failed.');
+  }
+
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error('Target domain did not resolve to any IP address.');
+  }
+
+  for (const addr of resolved) {
+    if (!addr || typeof addr.address !== 'string' || isPrivateIp(addr.address)) {
+      throw new Error('Target domain resolves to a restricted internal network address.');
+    }
+  }
+
+  return resolved;
+}
+
+/**
+ * Custom socket-connect DNS lookup passed to Undici `Agent` to validate DNS at
+ * connect time and pass ONLY validated IP addresses to the socket connector,
+ * preventing DNS rebinding (TOCTOU) attacks.
+ */
+export function createPinnedPublicLookup(lookupFn: DnsLookupAllFn = defaultDnsLookupAll) {
+  return (
+    hostname: string,
+    options: { all?: boolean },
+    callback: (
+      err: NodeJS.ErrnoException | null,
+      address: string | LookupAddress[],
+      family?: number
+    ) => void
+  ): void => {
+    void resolveAndValidatePublicAddresses(hostname, lookupFn)
+      .then((addresses) => {
+        if (options && options.all) {
+          callback(null, addresses);
+        } else {
+          callback(null, addresses[0].address, addresses[0].family);
+        }
+      })
+      .catch((err) => {
+        const error = (err instanceof Error ? err : new Error(String(err))) as NodeJS.ErrnoException;
+        error.code = error.code || 'EACCES';
+        callback(error, options?.all ? [] : '');
+      });
+  };
+}
+
+export function createPinnedPublicDispatcher(lookupFn: DnsLookupAllFn = defaultDnsLookupAll): Agent {
+  return new Agent({
+    connect: {
+      lookup: createPinnedPublicLookup(lookupFn),
+    },
+  });
+}
+
+const defaultPinnedPublicDispatcher = createPinnedPublicDispatcher();
+
+export async function validatePublicHttpUrl(
+  inputUrl: string,
+  options?: ValidatePublicUrlOptions
+): Promise<URL> {
   const trimmed = inputUrl.trim();
   const hasExplicitScheme =
     /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
@@ -137,62 +366,96 @@ export async function validatePublicHttpUrl(inputUrl: string): Promise<URL> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Only http and https URLs are supported.');
   }
+  if (options?.requireHttps && parsed.protocol !== 'https:') {
+    throw new Error('HTTPS is required for credentialed requests.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URLs containing embedded credentials are not allowed.');
+  }
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (
-    host === 'localhost' ||
-    host === '0.0.0.0' ||
-    host === '::1' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    (net.isIP(host) && isPrivateIp(host))
-  ) {
+  if (isForbiddenHostname(host) || (net.isIP(host) && isPrivateIp(host))) {
     throw new Error('Private or loopback network URLs cannot be crawled.');
   }
 
-  try {
-    const resolved = await dns.lookup(host, { all: true });
-    if (resolved.some((addr) => isPrivateIp(addr.address))) {
-      throw new Error('Target domain resolves to a restricted internal network address.');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('restricted internal network')) {
-      throw err;
-    }
-  }
+  await resolveAndValidatePublicAddresses(host, options?.lookupFn ?? defaultDnsLookupAll);
   return parsed;
+}
+
+function hasSensitiveHeaders(headersInit?: HeadersInit): boolean {
+  if (!headersInit) return false;
+  const headers = new Headers(headersInit);
+  return (
+    headers.has('authorization') ||
+    headers.has('proxy-authorization') ||
+    headers.has('cookie')
+  );
+}
+
+function isMutationMethod(method?: string): boolean {
+  const upper = (method || 'GET').toUpperCase();
+  return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
 }
 
 export async function safePublicFetchWithTrace(
   initialUrl: URL,
   init: Omit<RequestInit, 'redirect'>,
-  maxRedirects = 4
+  maxRedirects = 4,
+  options?: SafePublicFetchOptions
 ): Promise<{ res: Response; redirectChain: string[] }> {
-  let currentUrl = initialUrl;
-  const trace: string[] = [initialUrl.toString()];
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await fetch(currentUrl.toString(), { ...init, redirect: 'manual' });
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get('location');
-      if (!location || hop === maxRedirects) {
-        return { res, redirectChain: trace.length > 1 ? trace : [] };
+  const carriesCredentials = hasSensitiveHeaders(init.headers);
+  const carriesMutation = isMutationMethod(init.method) || init.body !== undefined;
+  const requireHttps = Boolean(options?.requireHttps || carriesCredentials);
+  const lookupFn = options?.lookupFn ?? defaultDnsLookupAll;
+  const customDispatcher =
+    options?.dispatcher ?? (options?.lookupFn ? createPinnedPublicDispatcher(lookupFn) : defaultPinnedPublicDispatcher);
+  const ownsDispatcher = !options?.dispatcher && Boolean(options?.lookupFn);
+  const fetchImpl = options?.fetchFn ?? (undiciFetch as unknown as typeof fetch);
+
+  let currentUrl = await validatePublicHttpUrl(initialUrl.toString(), { requireHttps, lookupFn });
+  const trace: string[] = [currentUrl.toString()];
+
+  try {
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const fetchInit: RequestInit & { dispatcher?: Dispatcher } = {
+        ...init,
+        redirect: 'manual',
+        ...(options?.fetchFn ? {} : { dispatcher: customDispatcher }),
+      };
+      const res = await fetchImpl(currentUrl.toString(), fetchInit);
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location || hop === maxRedirects) {
+          return { res, redirectChain: trace.length > 1 ? trace : [] };
+        }
+        await res.body?.cancel?.().catch(() => {});
+        const nextRaw = new URL(location, currentUrl.toString()).toString();
+        const nextUrl = await validatePublicHttpUrl(nextRaw, { requireHttps, lookupFn });
+        if (nextUrl.origin !== currentUrl.origin && (carriesCredentials || carriesMutation)) {
+          throw new Error(
+            'Refusing to follow cross-origin redirect carrying credentials or a mutation payload.'
+          );
+        }
+        currentUrl = nextUrl;
+        trace.push(currentUrl.toString());
+        continue;
       }
-      await res.body?.cancel?.().catch(() => {});
-      const nextRaw = new URL(location, currentUrl.toString()).toString();
-      currentUrl = await validatePublicHttpUrl(nextRaw);
-      trace.push(currentUrl.toString());
-      continue;
+      return { res, redirectChain: trace.length > 1 ? trace : [] };
     }
-    return { res, redirectChain: trace.length > 1 ? trace : [] };
+    throw new Error('Too many redirects.');
+  } finally {
+    if (ownsDispatcher && 'close' in customDispatcher && typeof customDispatcher.close === 'function') {
+      await customDispatcher.close().catch(() => {});
+    }
   }
-  throw new Error('Too many redirects.');
 }
 
 export async function safePublicFetch(
   initialUrl: URL,
   init: Omit<RequestInit, 'redirect'>,
-  maxRedirects = 4
+  maxRedirects = 4,
+  options?: SafePublicFetchOptions
 ): Promise<Response> {
-  const { res } = await safePublicFetchWithTrace(initialUrl, init, maxRedirects);
+  const { res } = await safePublicFetchWithTrace(initialUrl, init, maxRedirects, options);
   return res;
 }
 

@@ -256,6 +256,31 @@ function isoDateDaysAgo(days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
+function stripAngleBracketTagsLinear(input: string): string {
+  const out: string[] = [];
+  let inTag = false;
+  let tagDepth = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '<') {
+      inTag = true;
+      tagDepth += 1;
+      out.push(' ');
+      continue;
+    }
+    if (ch === '>' && inTag) {
+      tagDepth = Math.max(0, tagDepth - 1);
+      if (tagDepth === 0) inTag = false;
+      out.push(' ');
+      continue;
+    }
+    if (!inTag) {
+      out.push(ch);
+    }
+  }
+  return out.join('');
+}
+
 export function stripHtmlToText(input: unknown, maxLen: number): string {
   const raw = String(input || '').trim();
   if (!raw) return '';
@@ -275,8 +300,7 @@ export function stripHtmlToText(input: unknown, maxLen: number): string {
     const text = $.text().replace(/\s+/g, ' ').trim();
     return text.slice(0, maxLen);
   } catch {
-    return boundedInput
-      .replace(/<[^>]*>/g, ' ')
+    return stripAngleBracketTagsLinear(boundedInput)
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, maxLen);

@@ -122,21 +122,28 @@ async function wpFetchJson(
   authHeader: string,
   options: { method?: string; body?: unknown } = {}
 ): Promise<{ status: number; data: unknown; rawText: string }> {
-  const fullUrl = await validatePublicHttpUrl(new URL(endpointPath, baseUrl.origin).toString());
+  const fullUrl = await validatePublicHttpUrl(new URL(endpointPath, baseUrl.origin).toString(), {
+    requireHttps: true,
+  });
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 12000);
   try {
-    const res = await safePublicFetch(fullUrl, {
-      method: options.method || 'GET',
-      signal: ctrl.signal,
-      headers: {
-        Authorization: authHeader,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'User-Agent': 'RankPilotSync/1.0',
+    const res = await safePublicFetch(
+      fullUrl,
+      {
+        method: options.method || 'GET',
+        signal: ctrl.signal,
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'User-Agent': 'RankPilotSync/1.0',
+        },
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       },
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
+      4,
+      { requireHttps: true }
+    );
     const rawText = await readResponseTextWithLimit(res, {
       maxBytes: RESPONSE_LIMITS.wpApiJson,
       signal: ctrl.signal,
@@ -164,7 +171,7 @@ export async function verifyWordPressConnection(params: {
   seoPlugin: DetectedSeoPlugin;
   message: string;
 }> {
-  const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
+  const parsedUrl = await validatePublicHttpUrl(params.siteUrl, { requireHttps: true });
   const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
 
   let wpVerified = false;
@@ -262,7 +269,7 @@ export async function importWordPressCatalog(params: {
   secrets: WpSecrets;
   preferredPlugin: DetectedSeoPlugin;
 }): Promise<{ entities: ImportedWpEntity[]; warnings: string[] }> {
-  const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
+  const parsedUrl = await validatePublicHttpUrl(params.siteUrl, { requireHttps: true });
   const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
   const entities: ImportedWpEntity[] = [];
   const warnings: string[] = [];
@@ -448,7 +455,7 @@ export async function fetchRemoteEntitySnapshot(params: {
   remoteId: number;
   expectedTargetUrl?: string;
 }): Promise<RemoteEntitySnapshot> {
-  const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
+  const parsedUrl = await validatePublicHttpUrl(params.siteUrl, { requireHttps: true });
   const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
 
   let raw: Record<string, unknown> | null = null;
@@ -702,7 +709,7 @@ export async function pushChangeToWordPress(params: {
     focusKeyword?: string;
   };
 }): Promise<{ updated: boolean; detail: string; updatedKeys: WritableOptimizationFieldKey[] }> {
-  const parsedUrl = await validatePublicHttpUrl(params.siteUrl);
+  const parsedUrl = await validatePublicHttpUrl(params.siteUrl, { requireHttps: true });
   const { wpUsername, wpAppPassword, wcConsumerKey, wcConsumerSecret } = params.secrets;
   const allowEmpty = new Set<WritableOptimizationFieldKey>(params.allowEmptyFields || []);
   const canSendVal = (field: WritableOptimizationFieldKey, val: string | undefined): val is string => {

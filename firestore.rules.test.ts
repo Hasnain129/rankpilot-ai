@@ -78,6 +78,7 @@ async function expectAllowed(label: string, promise: Promise<unknown>) {
  *   firebase emulators:exec --only firestore --project demo-rankpilot-rules-test "npx tsx firestore.rules.test.ts"
  */
 import { assertIsolatedEmulatorEnv } from './scripts/emulatorGuard.ts';
+import { runAdvancedRulesIsolationTests } from './scripts/advancedRulesIsolation.ts';
 
 async function runTests() {
   const { projectId } = assertIsolatedEmulatorEnv();
@@ -1316,7 +1317,15 @@ async function runTests() {
       await expectAllowed('owner cleans up workflow article', deleteDoc(doc(userA, 'articles/art_workflow_1')));
     });
 
-    console.log('\nAll 32 Firestore security test groups (Dirty Dozen + On-Page SEO + Articles + Content Calendar + Content Management) passed.');
+    await runAdvancedRulesIsolationTests({
+      testEnv,
+      expectAllowed,
+      expectDenied,
+      runStep,
+      stepNumber: '33',
+    });
+
+    console.log('\nAll 33 Firestore security test groups (Dirty Dozen + On-Page SEO + Articles + Content Calendar + Content Management + Advanced Modules) passed.');
   } finally {
     await testEnv.cleanup();
   }

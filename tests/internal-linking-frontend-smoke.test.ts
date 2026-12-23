@@ -11,6 +11,7 @@ import type * as ReactNS from 'react';
 import type { Root } from 'react-dom/client';
 import type { GoogleGenAI } from '@google/genai';
 import { createApp } from '../server/app.ts';
+import { validatePublicHttpUrl } from '../server/crawler.ts';
 import { FirestoreRestError, getFirebaseConfig } from '../server/firebaseAuth.ts';
 import type { NavSection, Website, WpEntity } from '../src/types/index.ts';
 
@@ -548,6 +549,14 @@ describe('Phase 3.2 Internal Linking Frontend & Cross-Module Smoke', () => {
       return realFetch(input, init);
     }) as typeof fetch;
 
+    const fixtureValidatePublicHttpUrl = async (rawUrl: string): Promise<URL> => {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === 'https:' && parsed.hostname === 'summitpack.example.com') {
+        return parsed;
+      }
+      return validatePublicHttpUrl(rawUrl);
+    };
+
     const app = createApp({
       wpLivePublishingEnabled: false,
       internalLinkingDeps: {
@@ -557,6 +566,7 @@ describe('Phase 3.2 Internal Linking Frontend & Cross-Module Smoke', () => {
         fsCreateDoc,
         fsUpdateDoc,
         fsQueryByOwnerPaginated,
+        validatePublicHttpUrlFn: fixtureValidatePublicHttpUrl,
         extractSiteLinkGraphFn: async () => ({
           crawledIsFullSite: false,
           sitemapUrlsCount: 2,

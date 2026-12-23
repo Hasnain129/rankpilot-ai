@@ -27,6 +27,17 @@ export const HTML_PARSE_MAX_BYTES = {
   fragmentHtml: 250_000,
 } as const;
 
+/**
+ * Documented post-parse iterative DOM structural limits enforced before downstream traversal.
+ * Mitigates pathological nesting/width exposure in `domutils@3.2.2` without claiming to
+ * patch the lockfile dependency.
+ */
+export const DOM_LIMITS = {
+  maxDepth: 64,
+  maxHtmlNodes: 50_000,
+  maxXmlNodes: 100_000,
+} as const;
+
 const DEFAULT_CANCEL_TIMEOUT_MS = 250;
 
 export class ResponseTooLargeError extends Error {
@@ -42,6 +53,26 @@ export class ResponseTooLargeError extends Error {
     this.limitBytes = limitBytes;
     this.receivedBytes = receivedBytes;
     this.label = label;
+  }
+}
+
+export class DomComplexityError extends Error {
+  readonly code = 'DOM_TOO_COMPLEX';
+  readonly status = 413;
+  readonly label: string;
+  readonly reason: 'max_depth' | 'max_nodes';
+  readonly limit: number;
+
+  constructor(label: string, reason: 'max_depth' | 'max_nodes', limit: number) {
+    super(
+      reason === 'max_depth'
+        ? `${label} exceeded maximum allowed DOM nesting depth of ${limit}.`
+        : `${label} exceeded maximum allowed DOM node count of ${limit}.`
+    );
+    this.name = 'DomComplexityError';
+    this.label = label;
+    this.reason = reason;
+    this.limit = limit;
   }
 }
 
@@ -272,22 +303,67 @@ export async function readResponseTextWithLimit(
 }
 
 /**
+ * Iteratively validates parsed DOM depth and node count to block pathological trees
+ * before any downstream selector or `domutils` traversal runs.
+ */
+function enforceDomComplexityLimits(
+  root: unknown,
+  options: { maxDepth: number; maxNodes: number; label: string }
+): void {
+  const { maxDepth, maxNodes, label } = options;
+  if (!root || typeof root !== 'object') return;
+
+  const stack: Array<{ node: { children?: unknown[] }; depth: number }> = [
+    { node: root as { children?: unknown[] }, depth: 0 },
+  ];
+  let nodeCount = 0;
+
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const children = current.node.children;
+    if (!Array.isArray(children) || children.length === 0) continue;
+
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i];
+      nodeCount += 1;
+      if (nodeCount > maxNodes) {
+        throw new DomComplexityError(label, 'max_nodes', maxNodes);
+      }
+      const nextDepth = current.depth + 1;
+      if (nextDepth > maxDepth) {
+        throw new DomComplexityError(label, 'max_depth', maxDepth);
+      }
+      if (child && typeof child === 'object') {
+        const childObj = child as { children?: unknown[] };
+        if (Array.isArray(childObj.children) && childObj.children.length > 0) {
+          stack.push({ node: childObj, depth: nextDepth });
+        }
+      }
+    }
+  }
+}
+
+/**
  * Loads HTML or XML into Cheerio using the documented public `cheerio/slim` entry point:
  * 1. Mandatory validation and pre-parse UTF-8 byte-size enforcement (`Buffer.byteLength`).
  * 2. Exclusively uses `htmlparser2` + `dom-serializer` for BOTH HTML and XML — `parse5`
  *    and `parse5-adapter` are never imported or invoked at runtime, and no internal
  *    `_useHtmlParser2` option is required.
+ * 3. Iterative post-parse DOM complexity caps (depth <= 64, HTML nodes <= 50,000, XML nodes <= 100,000)
+ *    before returning the handle for downstream traversal.
  *
  * LIMITATIONS:
- * - `parse5@7.3.0` remains declared in `bun.lock` as a package dependency of `cheerio@1.2.0`
- *   until upstream Cheerio updates to `parse5 >= 8.1.1`.
- * - Synchronous parsing inside the same JS isolate cannot be preempted by a Promise timeout;
- *   byte limits bound work linearly without claiming full CPU-isolation.
+ * - `parse5@7.3.0`, `css-what@6.2.2`, and `domutils@3.2.2` remain declared in `bun.lock`
+ *   until upstream Cheerio updates those packages.
+ * - These limits are defense-in-depth runtime mitigations, not complete dependency vulnerability patches.
+ * - Synchronous parsing inside the same JS isolate cannot be preempted by a Promise timeout.
  */
 export function loadSafeHtml(
   markup: string,
   options?: {
     maxBytes?: number;
+    maxDepth?: number;
+    maxNodes?: number;
     xmlMode?: boolean;
     label?: string;
   }
@@ -300,6 +376,16 @@ export function loadSafeHtml(
       : xmlMode
         ? HTML_PARSE_MAX_BYTES.sitemapXml
         : HTML_PARSE_MAX_BYTES.pageHtml;
+  const maxDepth =
+    options?.maxDepth !== undefined
+      ? assertValidMaxBytes(options.maxDepth, 'maxDepth')
+      : DOM_LIMITS.maxDepth;
+  const maxNodes =
+    options?.maxNodes !== undefined
+      ? assertValidMaxBytes(options.maxNodes, 'maxNodes')
+      : xmlMode
+        ? DOM_LIMITS.maxXmlNodes
+        : DOM_LIMITS.maxHtmlNodes;
   const label = options?.label || (xmlMode ? 'XML document' : 'HTML document');
 
   const byteLength = Buffer.byteLength(safeInput, 'utf8');
@@ -307,8 +393,11 @@ export function loadSafeHtml(
     throw new ResponseTooLargeError(label, maxBytes, byteLength);
   }
 
-  return cheerio.load(
+  const $ = cheerio.load(
     safeInput,
     xmlMode ? { xml: { xmlMode: true, decodeEntities: true } } : { xml: false }
   );
+
+  enforceDomComplexityLimits($.root().get(0), { maxDepth, maxNodes, label });
+  return $;
 }

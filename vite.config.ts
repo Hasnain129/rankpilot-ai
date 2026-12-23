@@ -5,6 +5,11 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  // Staging overlay safety: do not build this Firebase config for a Vercel production deployment.
+  const firebaseConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8')) as { projectId?: string };
+  if (process.env.VERCEL_ENV === 'production' && firebaseConfig.projectId === 'rankpilot-ai-staging') {
+    throw new Error('Refusing Vercel production build with RankPilot AI staging Firebase configuration. Restore the production configuration before release.');
+  }
   return {
     plugins: [
       react(),

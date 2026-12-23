@@ -11,9 +11,9 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test --test-concurrency=2 --test-reporter=spec tests/*.test.ts",
-    "test:rules": "tools/firebase-emulator/node_modules/.bin/firebase emulators:exec --config firebase.json --only firestore --project demo-rankpilot-rules-test \"tsx firestore.rules.test.ts\"",
-    "test:rules:candidate": "tools/firebase-emulator/node_modules/.bin/firebase emulators:exec --config firebase.json --only firestore --project demo-rankpilot-rules-test \"tsx firestore.authoritative-candidate.rules.test.ts\"",
+    "test": "node scripts/run-staging-tests.mjs",
+    "test:rules": "node tools/firebase-emulator/node_modules/.bin/firebase emulators:exec --config firebase.json --only firestore --project demo-rankpilot-rules-test \"node --import tsx firestore.rules.test.ts\"",
+    "test:rules:candidate": "node tools/firebase-emulator/node_modules/.bin/firebase emulators:exec --config firebase.json --only firestore --project demo-rankpilot-rules-test \"node --import tsx firestore.authoritative-candidate.rules.test.ts\"",
     "audit:prod": "bun audit --prod",
     "audit:app": "bun audit",
     "audit:emulator": "bun audit --cwd tools/firebase-emulator"
@@ -34,6 +34,7 @@
     "motion": "^12.23.24",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "undici": "7.30.2",
     "vite": "^8.3.0"
   },
   "devDependencies": {
